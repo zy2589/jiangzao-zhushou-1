@@ -16,6 +16,11 @@ from PyInstaller.__main__ import run
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "降噪助手"
 FFMPEG = shutil.which("ffmpeg.exe") or shutil.which("ffmpeg")
+FFPROBE = shutil.which("ffprobe.exe") or shutil.which("ffprobe")
+if not FFPROBE and FFMPEG:
+    sibling_ffprobe = Path(FFMPEG).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+    if sibling_ffprobe.is_file():
+        FFPROBE = str(sibling_ffprobe)
 BUILD_DIR = ROOT / "build"
 DEPENDENCY_DIR = BUILD_DIR / "dependencies"
 ONEDIR_ROOT = BUILD_DIR / "portable"
@@ -145,6 +150,8 @@ def main() -> None:
         raise SystemExit("请在 Windows x64 上构建这个单文件 EXE。")
     if not FFMPEG or not Path(FFMPEG).is_file():
         raise SystemExit("构建前请把 ffmpeg.exe 加入 PATH。")
+    if not FFPROBE or not Path(FFPROBE).is_file():
+        raise SystemExit("构建前请把 ffprobe.exe 加入 PATH，或放在 ffmpeg.exe 旁边。")
     if not LAUNCHER_SOURCE.is_file():
         raise SystemExit(f"缺少启动器源码：{LAUNCHER_SOURCE}")
 
@@ -155,8 +162,10 @@ def main() -> None:
          "licenses/TkinterDnD2-LICENSE.txt"),
         (ROOT / "tools" / "deep-filter.exe", "tools"),
         (Path(FFMPEG), "tools"),
+        (Path(FFPROBE), "tools"),
         (yt_dlp, "tools"),
         (deno, "tools"),
+        (ROOT / "resolve_integration" / "降噪助手.lua", "resolve_integration"),
         (ROOT / "licenses" / "yt-dlp-LICENSE.txt", "licenses"),
         (ROOT / "licenses" / "yt-dlp-THIRD_PARTY_LICENSES.txt", "licenses"),
         (ROOT / "licenses" / "deno-LICENSE.txt", "licenses"),

@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -14,7 +15,7 @@ namespace DenoiseAssistantBootstrap
         private const string FooterMagic = "DENOISEZIP1";
 
         [STAThread]
-        private static int Main()
+        private static int Main(string[] args)
         {
             Mutex mutex = null;
             bool ownsMutex = false;
@@ -39,12 +40,21 @@ namespace DenoiseAssistantBootstrap
                     payloadLength = BitConverter.ToInt64(footer, 0);
                     hash = Encoding.ASCII.GetString(footer, 8, 64);
                     string magic = Encoding.ASCII.GetString(footer, 72, FooterMagic.Length);
-                    if (magic != FooterMagic || payloadLength <= 0)
+                    if (magic != FooterMagic || payloadLength <= 0 || !IsSha256Hex(hash))
                         throw new InvalidDataException("无法识别应用包格式。");
                     payloadOffset = executable.Length - FooterLength - payloadLength;
                     if (payloadOffset < 0)
                         throw new InvalidDataException("应用包长度信息无效。");
                 }
+
+                byte[] payloadDigest;
+                using (FileStream executable = new FileStream(self, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (RegionStream payload = new RegionStream(executable, payloadOffset, payloadLength))
+                using (SHA256 sha256 = SHA256.Create())
+                    payloadDigest = sha256.ComputeHash(payload);
+                string actualHash = BitConverter.ToString(payloadDigest).Replace("-", "").ToLowerInvariant();
+                if (!string.Equals(actualHash, hash, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("应用包校验失败，请重新获取完整的降噪助手安装文件。");
 
                 string versionDirectory = Path.Combine(cacheRoot, hash);
                 string readyFile = Path.Combine(versionDirectory, ".ready");
@@ -70,6 +80,7 @@ namespace DenoiseAssistantBootstrap
                 startInfo.FileName = appExecutable;
                 startInfo.WorkingDirectory = versionDirectory;
                 startInfo.UseShellExecute = false;
+                startInfo.Arguments = args == null ? string.Empty : string.Join(" ", args);
                 Process.Start(startInfo);
                 return 0;
             }
@@ -95,6 +106,20 @@ namespace DenoiseAssistantBootstrap
                 if (mutex != null)
                     mutex.Dispose();
             }
+        }
+
+        private static bool IsSha256Hex(string value)
+        {
+            if (value == null || value.Length != 64)
+                return false;
+            foreach (char character in value)
+            {
+                if (!((character >= '0' && character <= '9') ||
+                      (character >= 'a' && character <= 'f') ||
+                      (character >= 'A' && character <= 'F')))
+                    return false;
+            }
+            return true;
         }
 
         private static void ExtractPayload(string executablePath, long offset, long length, string destination)

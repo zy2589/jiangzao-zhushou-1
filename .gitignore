@@ -3,5 +3,6 @@ __pycache__/
 .pytest_cache/
 /vendor/
 /ResolveCache/
+/缓存/
 /build/
 /dist/

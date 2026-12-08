@@ -16,12 +16,19 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import webbrowser
+import wave
 import zlib
 from pathlib import Path
 from typing import Callable
 
+from resolve_bridge import ResolveBridge, ResolveBridgeError
+
 APP_DIR = Path(__file__).resolve().parent
+SOFTWARE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR
+APP_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "DenoiseAssistant"
+APP_CACHE_DIR = APP_DATA_DIR / "Cache"
 VENDOR_DIR = APP_DIR / "vendor_new"
 if str(VENDOR_DIR) not in sys.path:
     sys.path.insert(0, str(VENDOR_DIR))
@@ -318,6 +325,58 @@ def ffmpeg_path(settings: dict) -> str:
     return path
 
 
+def ffprobe_path(settings: dict) -> str:
+    bundled = APP_DIR / "tools" / "ffprobe.exe"
+    if getattr(sys, "frozen", False) and bundled.is_file():
+        return str(bundled)
+    sibling = Path(ffmpeg_path(settings)).with_name("ffprobe.exe")
+    if sibling.is_file():
+        return str(sibling)
+    path = shutil.which("ffprobe.exe") or shutil.which("ffprobe")
+    if not path or not Path(path).is_file():
+        raise ProcessError("没有找到 ffprobe.exe，无法保留原视频的音画起始偏移。")
+    return path
+
+
+def _media_audio_video_timing(source: Path, settings: dict) -> tuple[float, float | None]:
+    probe = run_command([
+        ffprobe_path(settings), "-v", "error", "-show_streams", "-show_format",
+        "-of", "json", str(source),
+    ])
+    metadata = json.loads(probe.stdout or "{}")
+    format_start = 0.0
+    try:
+        format_start = float((metadata.get("format") or {}).get("start_time", 0.0))
+    except (TypeError, ValueError):
+        pass
+
+    streams = metadata.get("streams") or []
+    audio = next((stream for stream in streams if stream.get("codec_type") == "audio"), None)
+    video = next((
+        stream for stream in streams
+        if stream.get("codec_type") == "video"
+        and not (stream.get("disposition") or {}).get("attached_pic", 0)
+    ), None)
+    if audio is None:
+        raise ProcessError("视频素材没有可处理的音轨。")
+    try:
+        audio_duration = float(audio.get("duration"))
+        if audio_duration <= 0:
+            audio_duration = None
+    except (TypeError, ValueError):
+        audio_duration = None
+    if video is None:
+        return 0.0, audio_duration
+
+    def start_time(stream: dict) -> float:
+        try:
+            return float(stream.get("start_time"))
+        except (TypeError, ValueError):
+            return format_start
+
+    return start_time(audio) - start_time(video), audio_duration
+
+
 def deep_filter_path(settings: dict) -> str:
     bundled = APP_DIR / "tools" / "deep-filter.exe"
     if getattr(sys, "frozen", False) and bundled.is_file():
@@ -359,6 +418,60 @@ def unique_output_path(source: Path, output_dir: Path, suffix: str, extension: s
 
 def _download_folder() -> Path:
     return Path.home() / "Downloads" / "降噪助手下载"
+
+
+def _cache_folder() -> Path:
+    return APP_CACHE_DIR
+
+
+def cleanup_cache(max_age_days: int = 7) -> tuple[int, str | None]:
+    """Remove files older than the retention period from the app-local cache."""
+    cache_dir = _cache_folder()
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return 0, f"无法创建缓存目录：{exc}"
+
+    work_caches = [cache_dir / "DaVinciResolve"]
+    runtime_root = APP_DATA_DIR / "Runtime"
+    if runtime_root.is_dir():
+        try:
+            runtime_dirs = [path for path in runtime_root.iterdir() if path.is_dir() and not path.is_symlink()]
+        except OSError:
+            runtime_dirs = []
+        for runtime_dir in runtime_dirs:
+            work_caches.append(runtime_dir / "Cache" / "DaVinciResolve")
+            work_caches.append(runtime_dir / "缓存" / "DaVinciResolve")
+            try:
+                for legacy_dir in runtime_dir.iterdir():
+                    if (legacy_dir.is_dir() and not legacy_dir.is_symlink()
+                            and "\ufffd" in legacy_dir.name):
+                        work_caches.append(legacy_dir / "DaVinciResolve")
+            except OSError:
+                continue
+    cutoff = time.time() - max_age_days * 24 * 60 * 60
+    removed = 0
+    seen: set[Path] = set()
+    for work_cache in work_caches:
+        try:
+            if not work_cache.is_dir() or work_cache.is_symlink():
+                continue
+            resolved_root = work_cache.resolve()
+            if resolved_root in seen:
+                continue
+            seen.add(resolved_root)
+            for path in sorted(work_cache.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+                try:
+                    if path.is_file() and not path.is_symlink() and path.stat().st_mtime < cutoff:
+                        path.unlink()
+                        removed += 1
+                    elif path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
+                        path.rmdir()
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return removed, None
 
 
 def _url_is_direct_media(url: str) -> bool:
@@ -508,40 +621,75 @@ def download_media_link(
     return _download_platform_media(url, settings, report)
 
 
-def _prepare_wav(source: Path, destination: Path, ffmpeg: str) -> None:
+def _prepare_wav(
+    source: Path, destination: Path, ffmpeg: str, target_duration: float | None = None
+) -> None:
     # DeepFilterNet expects 48 kHz WAV. The app uses mono/stereo for voice work.
+    audio_filter = "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
+    if target_duration is not None and target_duration > 0:
+        target_frames = round(target_duration * 48_000)
+        audio_filter += f",apad=whole_len={target_frames},atrim=end_sample={target_frames}"
     run_command([
         ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-        "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(destination),
+        "-map", "0:a:0", "-vn", "-af", audio_filter,
+        "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(destination),
     ])
 
 
-def _run_deepfilter(source_wav: Path, output_dir: Path, settings: dict) -> Path:
+def _run_deepfilter(source_wav: Path, output_dir: Path, settings: dict, strength: int) -> Path:
     binary = deep_filter_path(settings)
     output_dir.mkdir(parents=True, exist_ok=True)
-    run_command([binary, "-D", "-o", str(output_dir), str(source_wav)])
+    attenuation_limit_db = max(0, min(100, int(strength)))
+    run_command([
+        binary, "-D", "-a", str(attenuation_limit_db),
+        "-o", str(output_dir), str(source_wav),
+    ])
     outputs = sorted(output_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not outputs:
         raise ProcessError("DeepFilterNet 已运行，但没有生成 WAV 文件。")
     return outputs[0]
 
 
-def _blend_audio(original_wav: Path, filtered_wav: Path, output_wav: Path, strength: int, ffmpeg: str) -> Path:
-    wet = max(0.0, min(1.0, strength / 100.0))
-    if wet <= 0.001:
-        shutil.copy2(original_wav, output_wav)
-        return output_wav
-    if wet >= 0.999:
-        shutil.copy2(filtered_wav, output_wav)
-        return output_wav
-    dry = 1.0 - wet
+def _run_deepfilter_with_startup_context(
+    source_wav: Path, workdir: Path, settings: dict, ffmpeg: str, strength: int
+) -> Path:
+    # Warm up the recurrent model on one second of real opening audio, then
+    # discard that context copy so the output remains aligned to the source.
+    with wave.open(str(source_wav), "rb") as reader:
+        sample_rate = reader.getframerate()
+        total_frames = reader.getnframes()
+    if sample_rate <= 0 or total_frames <= 0:
+        raise ProcessError("转换后的音轨为空或格式无效。")
+    strength = max(0, min(100, int(strength)))
+    if strength == 0:
+        return source_wav
+
+    startup_context_seconds = 1.0
+    preroll_frames = min(int(sample_rate * startup_context_seconds), total_frames)
+    preroll_input = workdir / "source_with_startup_context.wav"
+    preroll_filter = (
+        f"[0:a]atrim=start_sample=0:end_sample={preroll_frames},"
+        "asetpts=PTS-STARTPTS[context];"
+        "[0:a]asetpts=PTS-STARTPTS[source];"
+        "[context][source]concat=n=2:v=0:a=1[out]"
+    )
     run_command([
-        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-        "-i", str(original_wav), "-i", str(filtered_wav),
-        "-filter_complex", f"[0:a][1:a]amix=inputs=2:weights='{dry:.3f} {wet:.3f}':normalize=0[a]",
-        "-map", "[a]", "-ar", "48000", "-c:a", "pcm_s16le", str(output_wav),
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source_wav),
+        "-filter_complex", preroll_filter, "-map", "[out]", "-ar", str(sample_rate),
+        "-ac", "2", "-c:a", "pcm_s16le", str(preroll_input),
     ])
-    return output_wav
+
+    enhanced = _run_deepfilter(preroll_input, workdir / "deepfilter_out", settings, strength)
+    aligned = workdir / "filtered_aligned.wav"
+    expected_end = preroll_frames + total_frames
+    run_command([
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(enhanced),
+        "-af",
+        f"apad=whole_len={expected_end},atrim=start_sample={preroll_frames}:"
+        f"end_sample={expected_end},asetpts=PTS-STARTPTS",
+        "-ar", str(sample_rate), "-ac", "2", "-c:a", "pcm_s16le", str(aligned),
+    ])
+    return aligned
 
 
 def process_audio_file(source: Path, destination: Path, settings: dict) -> Path:
@@ -551,29 +699,27 @@ def process_audio_file(source: Path, destination: Path, settings: dict) -> Path:
         workdir = Path(work)
         prepared = workdir / "source_48k.wav"
         _prepare_wav(source, prepared, ffmpeg)
-        filtered = _run_deepfilter(prepared, workdir / "deepfilter_out", settings)
-        blended = workdir / "denoised_mix.wav"
-        _blend_audio(prepared, filtered, blended, strength, ffmpeg)
+        filtered = _run_deepfilter_with_startup_context(prepared, workdir, settings, ffmpeg, strength)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(blended, destination)
+        shutil.copy2(filtered, destination)
     return destination
 
 
 def process_video_file(source: Path, destination: Path, settings: dict) -> Path:
     ffmpeg = ffmpeg_path(settings)
+    audio_offset, source_audio_duration = _media_audio_video_timing(source, settings)
     strength = int(settings.get("strength", 75))
     with tempfile.TemporaryDirectory(prefix="denoise-video-") as work:
         workdir = Path(work)
         prepared = workdir / "source_48k.wav"
-        _prepare_wav(source, prepared, ffmpeg)
-        filtered = _run_deepfilter(prepared, workdir / "deepfilter_out", settings)
-        mixed = workdir / "denoised_mix.wav"
-        _blend_audio(prepared, filtered, mixed, strength, ffmpeg)
+        _prepare_wav(source, prepared, ffmpeg, source_audio_duration)
+        filtered = _run_deepfilter_with_startup_context(prepared, workdir, settings, ffmpeg, strength)
 
         destination.parent.mkdir(parents=True, exist_ok=True)
         audio_codec = "libopus" if destination.suffix.lower() == ".webm" else "aac"
         mux = [
-            ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), "-i", str(mixed),
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-copyts", "-start_at_zero",
+            "-i", str(source), "-itsoffset", f"{audio_offset:.9f}", "-i", str(filtered),
             "-map", "0:v?", "-map", "1:a:0", "-map_metadata", "0", "-map_chapters", "0",
             "-c:v", "copy", "-c:a", audio_codec, "-b:a", "192k", str(destination),
         ]
@@ -627,17 +773,34 @@ class DenoiseAssistant:
         self.output_queue: queue.Queue = queue.Queue()
         self.worker: threading.Thread | None = None
         self.is_processing = False
+        self.resolve_bridge = ResolveBridge()
+        self.resolve_bridge.touch_client()
+        self.resolve_script_updated = False
+        self.resolve_setup_error: str | None = None
+        try:
+            if not self.resolve_bridge.script_is_current():
+                self.resolve_bridge.install_script()
+                self.resolve_script_updated = True
+        except (OSError, ResolveBridgeError) as exc:
+            self.resolve_setup_error = str(exc)
+        self.resolve_request_pending = False
+        self.resolve_mode_active = False
+        self.resolve_timeline_info: dict | None = None
+        self.resolve_track_options: list[dict] = []
+        self.resolve_was_connected = False
+        self.cache_cleanup_count, self.cache_setup_error = cleanup_cache()
         self._configure_window()
         self.root.protocol("WM_DELETE_WINDOW", self.exit_assistant)
         self._build_ui()
         self._refresh_engine_status()
         self._fit_window_to_content()
         self.root.after(150, self._drain_queue)
+        self.root.after(750, self._refresh_resolve_status)
 
     def _configure_window(self) -> None:
         self.root.title("降噪助手")
-        self.root.geometry("390x600")
-        self.root.minsize(370, 560)
+        self.root.geometry("405x720")
+        self.root.minsize(220, 360)
         self.root.resizable(False, False)
         self.root.configure(bg=self.BG)
         self.root.attributes("-topmost", True)
@@ -667,16 +830,60 @@ class DenoiseAssistant:
         self.root.update_idletasks()
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
-        width = min(max(390, self.root.winfo_reqwidth()), max(370, screen_w - 40))
-        height = min(max(560, self.root.winfo_reqheight()), max(560, screen_h - 80))
-        self.root.geometry(f"{width}x{height}")
-        self.root.minsize(min(width, 370), min(height, 560))
+        available_h = max(360, screen_h - 48)
+        available_w = max(220, screen_w - 24)
+        width = min(450, available_w, int(available_h * 9 / 16))
+        width = max(220, width)
+        height = round(width * 16 / 9)
+        x = max(0, (screen_w - width) // 2)
+        y = max(0, (screen_h - height) // 2)
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
+        self.root.update_idletasks()
+
+        wrap_width = max(160, width - 44)
+        self.resolve_timeline_label.configure(wraplength=max(100, width - 120))
+        self.resolve_hint_label.configure(wraplength=wrap_width)
+        self.cache_info_label.configure(wraplength=max(110, width - 115))
+        self.engine_status.configure(wraplength=wrap_width)
+        self.strength_help_label.configure(wraplength=wrap_width)
+        self.local_help_label.configure(wraplength=wrap_width)
+
+        try:
+            base_scaling = float(self.root.tk.call("tk", "scaling"))
+        except (tk.TclError, TypeError, ValueError):
+            base_scaling = 1.0
+        scale = 1.0
+        for _ in range(6):
+            try:
+                self.root.tk.call("tk", "scaling", base_scaling * scale)
+            except tk.TclError:
+                break
+            self.root.update_idletasks()
+            content_height = self.body_content.winfo_reqheight()
+            if content_height <= height:
+                break
+            next_scale = max(0.58, scale * height / content_height * 0.96)
+            if next_scale >= scale:
+                break
+            scale = next_scale
+
+        try:
+            self.root.tk.call("tk", "scaling", base_scaling * scale)
+        except tk.TclError:
+            pass
+        self.root.update_idletasks()
+
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
+        self.root.minsize(width, height)
+        self.root.maxsize(width, height)
+        self.root.update_idletasks()
+        self.scroll_canvas.yview_moveto(0.0)
 
     def _card(self, parent: tk.Widget, title: str | None = None) -> tk.Frame:
         frame = tk.Frame(parent, bg=self.PANEL, highlightbackground=self.BORDER, highlightthickness=1)
         if title:
-            tk.Label(frame, text=title, bg=self.PANEL, fg=self.TEXT, font=("Microsoft YaHei UI", 11, "bold"))\
-                .pack(anchor="w", padx=9, pady=(7, 4))
+            tk.Label(frame, text=title, bg=self.PANEL, fg=self.TEXT, font=("Microsoft YaHei UI", 10, "bold"))\
+                .pack(anchor="w", padx=8, pady=(4, 2))
         return frame
 
     def _button(self, parent: tk.Widget, text: str, command: Callable, primary: bool = False,
@@ -684,16 +891,100 @@ class DenoiseAssistant:
         return RoundedButton(parent, text, command, self.BUTTON_BG, self.BUTTON_PRIMARY, primary, compact)
 
     def _build_ui(self) -> None:
-        body = tk.Frame(self.root, bg=self.BG, padx=9, pady=6)
-        body.pack(fill="both", expand=True)
+        viewport = tk.Frame(self.root, bg=self.BG)
+        viewport.pack(fill="both", expand=True)
+        self.scroll_canvas = tk.Canvas(viewport, bg=self.BG, highlightthickness=0, bd=0)
+        self.scroll_canvas.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(self.scroll_canvas, bg=self.BG, padx=8, pady=3)
+        self.body_content = body
+        self.scroll_window = self.scroll_canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda _event: self.scroll_canvas.configure(
+            scrollregion=self.scroll_canvas.bbox("all")))
+        self.scroll_canvas.bind("<Configure>", lambda event: self.scroll_canvas.itemconfigure(
+            self.scroll_window, width=event.width))
+        self.root.bind_all("<MouseWheel>", self._scroll_with_mousewheel)
 
         top = tk.Frame(body, bg=self.BG)
-        top.pack(fill="x", pady=(0, 3))
+        top.pack(fill="x", pady=(0, 1))
         tk.Label(top, text="✂ 降噪助手", bg=self.BG, fg=self.TEXT,
                  font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
+        self.resolve_button = self._button(top, "刷新时间线", self._open_resolve_mode, compact=True)
+        self.resolve_button.pack(side="right", padx=(7, 0))
+        self.resolve_status_label = tk.Label(top, text="未连接", bg=self.BG, fg=self.MUTED,
+                                             font=("Microsoft YaHei UI", 8))
+        self.resolve_status_label.pack(side="right")
+
+        resolve_card = self._card(body, "DaVinci Resolve 时间线降噪")
+        resolve_card.pack(fill="x", pady=(0, 3))
+        current_line = tk.Frame(resolve_card, bg=self.PANEL)
+        current_line.pack(fill="x", padx=8, pady=(1, 1))
+        tk.Label(current_line, text="当前时间线", bg=self.PANEL, fg=self.MUTED,
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        self.resolve_timeline_label = tk.Label(current_line, text="等待 Resolve 连接",
+                                               bg=self.PANEL, fg=self.TEXT, anchor="e",
+                                               justify="right", wraplength=260,
+                                               font=("Microsoft YaHei UI", 9, "bold"))
+        self.resolve_timeline_label.pack(side="right", fill="x", expand=True, padx=(8, 0))
+
+        track_line = tk.Frame(resolve_card, bg=self.PANEL)
+        track_line.pack(fill="x", padx=8, pady=(1, 2))
+        tk.Label(track_line, text="处理音轨", bg=self.PANEL, fg=self.MUTED,
+                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 8))
+        self.resolve_track_var = tk.StringVar(value="音频 1")
+        self.resolve_track_combo = ttk.Combobox(
+            track_line, textvariable=self.resolve_track_var, state="disabled", values=("音频 1",),
+        )
+        self.resolve_track_combo.pack(side="left", fill="x", expand=True)
+        self.resolve_track_combo.current(0)
+        self.resolve_track_combo.bind("<<ComboboxSelected>>", self._update_resolve_output_hint)
+        if self.resolve_setup_error:
+            resolve_hint = f"Resolve 连接设置失败：{self.resolve_setup_error}"
+            resolve_hint_color = self.RED
+        elif self.resolve_script_updated:
+            resolve_hint = "已自动更新 Resolve 脚本。回到 Resolve 再运行“工作区 → 脚本 → Utility → 降噪助手”；首次安装后菜单未刷新时重启 Resolve。"
+            resolve_hint_color = "#e2b95b"
+        else:
+            watcher_state = self.resolve_bridge.get_watcher_status()
+            resolve_hint = "在 Resolve 运行“工作区 → 脚本 → Utility → 降噪助手”，后台监听器会自动打开本软件并连接时间线。"
+            if watcher_state == "disabled":
+                resolve_hint = "Resolve 自动启动监听器已关闭。请先打开本软件，再运行 Resolve 菜单脚本。可用“降噪助手.exe --enable-watcher”重新启用。"
+            elif watcher_state == "session_only":
+                resolve_hint += "（本次登录内可用；请检查 Windows 启动项权限。）"
+            elif watcher_state not in {"ready", "running"}:
+                resolve_hint = "后台监听器未就绪。请重启降噪助手；若仍失败，请检查 Windows 启动项权限。"
+            resolve_hint_color = self.MUTED
+        self.resolve_hint_label = tk.Label(
+            resolve_card, text=resolve_hint,
+            bg=self.PANEL, fg=resolve_hint_color, wraplength=345, justify="left",
+            font=("Microsoft YaHei UI", 8),
+        )
+        self.resolve_hint_label.pack(anchor="w", padx=8, pady=(0, 2))
+        cache_row = tk.Frame(resolve_card, bg=self.PANEL)
+        cache_row.pack(fill="x", padx=8, pady=(0, 2))
+        cache_note = "临时缓存 7 天清理；成品保留"
+        if self.cache_setup_error:
+            cache_note = self.cache_setup_error
+        self.cache_info_label = tk.Label(cache_row, text=cache_note, bg=self.PANEL, fg=self.RED if self.cache_setup_error else self.MUTED,
+                                         wraplength=235, justify="left", font=("Microsoft YaHei UI", 8))
+        self.cache_info_label.pack(side="left", fill="x", expand=True)
+        self._button(cache_row, "打开缓存", self._open_cache_folder, compact=True).pack(side="right")
+
+        resolve_options = tk.Frame(resolve_card, bg=self.PANEL)
+        resolve_options.pack(fill="x", padx=6, pady=(0, 3))
+        self.resolve_range_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            resolve_options, text="只处理时间线 In/Out 标记范围", variable=self.resolve_range_var,
+            bg=self.PANEL, fg=self.TEXT, activebackground=self.PANEL, activeforeground=self.TEXT,
+            selectcolor=self.PANEL_ALT, font=("Microsoft YaHei UI", 8), padx=0, pady=0,
+        ).pack(anchor="w")
+        self.resolve_process_button = self._button(
+            resolve_card, "生成降噪并添加到 DaVinci", self._start_selected_resolve_processing, primary=True,
+        )
+        self.resolve_process_button.pack(fill="x", padx=8, pady=(1, 3))
+        self.resolve_process_button.configure(state="disabled")
 
         engine_card = self._card(body, "专业降噪 · 全部离线")
-        engine_card.pack(fill="x", pady=(0, 5))
+        engine_card.pack(fill="x", pady=(0, 3))
         engine_row = tk.Frame(engine_card, bg=self.PANEL)
         engine_row.pack(fill="x", padx=8)
         tk.Label(engine_row, text="降噪模块", bg=self.PANEL, fg=self.MUTED,
@@ -705,53 +996,59 @@ class DenoiseAssistant:
         self.engine_combo.bind("<<ComboboxSelected>>", lambda _event: self._refresh_engine_status())
         self.engine_status = tk.Label(engine_card, text="", bg=self.PANEL, fg=self.MUTED, justify="left",
                                       wraplength=345, font=("Microsoft YaHei UI", 9))
-        self.engine_status.pack(anchor="w", padx=8, pady=(4, 3))
+        self.engine_status.pack(anchor="w", padx=8, pady=(2, 2))
 
         strength_row = tk.Frame(engine_card, bg=self.PANEL)
-        strength_row.pack(fill="x", padx=8, pady=(0, 2))
+        strength_row.pack(fill="x", padx=8, pady=(0, 1))
         self.strength_var = tk.IntVar(value=max(0, min(100, int(self.settings.get("strength", 75)))))
-        self.strength_label = tk.Label(strength_row, text="净化强度", bg=self.PANEL, fg=self.TEXT,
+        self.strength_label = tk.Label(strength_row, text="降噪上限", bg=self.PANEL, fg=self.TEXT,
                                        font=("Microsoft YaHei UI", 9, "bold"))
         self.strength_label.pack(side="left")
-        strength_controls = tk.Frame(engine_card, bg=self.PANEL)
-        strength_controls.pack(fill="x", padx=8, pady=(0, 2))
-        self.strength_canvas = tk.Canvas(strength_controls, height=32, bg=self.PANEL,
-                                        highlightthickness=0, bd=0, cursor="hand2", takefocus=True)
-        self.strength_canvas.pack(side="left", fill="x", expand=True)
-        self.strength_canvas.bind("<Configure>", lambda _event: self._draw_strength_slider())
-        self.strength_canvas.bind("<Button-1>", self._set_strength_from_event)
-        self.strength_canvas.bind("<B1-Motion>", self._set_strength_from_event)
-        strength_stepper = tk.Frame(strength_controls, bg=self.PANEL_ALT,
+        strength_stepper = tk.Frame(strength_row, bg=self.PANEL_ALT,
                                     highlightbackground=self.BORDER, highlightthickness=1)
-        strength_stepper.pack(side="right", padx=(6, 0), pady=1)
+        strength_stepper.pack(side="right", pady=1)
         self._button(strength_stepper, "−", lambda: self._adjust_strength(-1), compact=True)\
             .pack(side="left", padx=(2, 1), pady=2)
-        self.strength_value_label = tk.Label(strength_stepper, text="35%", width=4,
+        self.strength_value_label = tk.Label(strength_stepper, text="35 dB", width=6,
                                              bg=self.PANEL_ALT, fg=self.TEXT,
                                              font=("Microsoft YaHei UI", 9, "bold"))
         self.strength_value_label.pack(side="left")
         self._button(strength_stepper, "+", lambda: self._adjust_strength(1), compact=True)\
             .pack(side="left", padx=(1, 2), pady=2)
-        tk.Label(engine_card, text="数值表示降噪音频的混入比例；越高降噪越明显，过高可能削弱人声细节。",
-                 bg=self.PANEL, fg=self.MUTED, wraplength=345, justify="left",
-                 font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=8, pady=(0, 3))
+        strength_controls = tk.Frame(engine_card, bg=self.PANEL)
+        strength_controls.pack(fill="x", padx=8, pady=(0, 1))
+        self.strength_canvas = tk.Canvas(strength_controls, height=32, bg=self.PANEL,
+                                        highlightthickness=0, bd=0, cursor="hand2", takefocus=True)
+        self.strength_canvas.pack(fill="x", expand=True)
+        self.strength_canvas.bind("<Configure>", lambda _event: self._draw_strength_slider())
+        self.strength_canvas.bind("<Button-1>", self._set_strength_from_event)
+        self.strength_canvas.bind("<B1-Motion>", self._set_strength_from_event)
+        self.strength_help_label = tk.Label(
+            engine_card, text="数值是最大衰减量（dB）；越高降噪越强，可能削弱轻声。0 dB 不降噪。",
+            bg=self.PANEL, fg=self.MUTED, wraplength=345, justify="left",
+            font=("Microsoft YaHei UI", 8),
+        )
+        self.strength_help_label.pack(anchor="w", padx=8, pady=(0, 1))
         self._update_strength()
 
         self.auto_close_var = tk.BooleanVar(value=True)
         tk.Checkbutton(engine_card, text="处理完成后收起助手", variable=self.auto_close_var,
                        bg=self.PANEL, fg=self.TEXT, activebackground=self.PANEL, activeforeground=self.TEXT,
-                       selectcolor=self.PANEL_ALT, font=("Microsoft YaHei UI", 9),
-                       padx=0, pady=0).pack(anchor="w", padx=6, pady=(0, 5))
+                       selectcolor=self.PANEL_ALT, font=("Microsoft YaHei UI", 8),
+                       padx=0, pady=0).pack(anchor="w", padx=6, pady=(0, 2))
 
         media_card = self._card(body, "本地音频降噪")
         self.local_card = media_card
         media_card.pack(fill="x", expand=False)
-        tk.Label(media_card, text="拖入或添加音视频素材；视频保留画面并替换音轨。",
-                 bg=self.PANEL, fg=self.MUTED, justify="left", wraplength=345,
-                 font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=8, pady=(0, 4))
+        self.local_help_label = tk.Label(
+            media_card, text="拖入或添加音视频；视频画面保留，仅替换音轨。",
+            bg=self.PANEL, fg=self.MUTED, justify="left", wraplength=345,
+            font=("Microsoft YaHei UI", 8),
+        )
+        self.local_help_label.pack(anchor="w", padx=8, pady=(0, 2))
 
         link_row = tk.Frame(media_card, bg=self.PANEL)
-        link_row.pack(fill="x", padx=8, pady=(0, 4))
+        link_row.pack(fill="x", padx=8, pady=(0, 2))
         tk.Label(link_row, text="链接", bg=self.PANEL, fg=self.MUTED,
                  font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 6))
         self.link_entry = tk.Entry(link_row, bg=self.PANEL_ALT, fg=self.TEXT,
@@ -767,24 +1064,24 @@ class DenoiseAssistant:
         self.file_list = tk.Listbox(list_holder, bg=self.PANEL_ALT, fg=self.TEXT, selectbackground="#505050",
                                     selectforeground="white", highlightthickness=0, relief="flat",
                                     font=("Microsoft YaHei UI", 9), activestyle="none", height=2)
-        self.file_list.pack(fill="x", padx=5, pady=4)
+        self.file_list.pack(fill="x", padx=4, pady=2)
         self.file_list.insert("end", "还没有添加素材")
         self._enable_media_drop(list_holder)
 
         file_buttons = tk.Frame(media_card, bg=self.PANEL)
-        file_buttons.pack(fill="x", padx=8, pady=2)
+        file_buttons.pack(fill="x", padx=8, pady=1)
         self._button(file_buttons, "＋ 添加素材", self.add_files).pack(side="left", fill="x", expand=True)
         self._button(file_buttons, "移除选中", self.remove_selected).pack(side="left", fill="x", expand=True, padx=(6, 0))
         out_row = tk.Frame(media_card, bg=self.PANEL)
-        out_row.pack(fill="x", padx=8, pady=(0, 4))
+        out_row.pack(fill="x", padx=8, pady=(0, 2))
         tk.Label(out_row, text="输出位置", bg=self.PANEL, fg=self.MUTED,
                  font=("Microsoft YaHei UI", 9)).pack(side="left")
         tk.Label(out_row, text="素材所在文件夹", bg=self.PANEL_ALT, fg=self.TEXT,
                  anchor="w", font=("Microsoft YaHei UI", 9)).pack(side="left", fill="x", expand=True, padx=(8, 0), ipady=2)
         self.process_button = self._button(media_card, "生成本地降噪素材", self.start_processing, primary=True)
-        self.process_button.pack(fill="x", padx=8, pady=(0, 3))
+        self.process_button.pack(fill="x", padx=8, pady=(0, 1))
         local_progress_row = tk.Frame(media_card, bg=self.PANEL)
-        local_progress_row.pack(fill="x", padx=8, pady=(0, 4))
+        local_progress_row.pack(fill="x", padx=8, pady=(0, 2))
         self.local_progress_label = tk.Label(local_progress_row, text="等待素材", width=11,
                                              anchor="w", bg=self.PANEL, fg=self.MUTED,
                                              font=("Microsoft YaHei UI", 8))
@@ -796,7 +1093,284 @@ class DenoiseAssistant:
 
         self.status_var = tk.StringVar(value="准备就绪。")
 
+    def _refresh_resolve_status(self) -> None:
+        self.resolve_bridge.touch_client()
+        connected = self.resolve_bridge.is_connected()
+        if connected:
+            if not self.resolve_was_connected:
+                self.resolve_status_label.configure(text="已连接", fg="#63d38a")
+                self.resolve_was_connected = True
+                self._request_resolve_timeline()
+        else:
+            was_connected = self.resolve_was_connected or self.resolve_timeline_info is not None
+            self.resolve_was_connected = False
+            self.resolve_status_label.configure(text="未连接", fg=self.MUTED)
+            if not self.is_processing:
+                self.resolve_timeline_info = None
+                self.resolve_track_options = []
+                self.resolve_track_combo.configure(state="disabled", values=("音频 1",))
+                self.resolve_track_combo.current(0)
+                self.resolve_track_var.set("音频 1")
+                self.resolve_timeline_label.configure(text="等待 Resolve 连接")
+                self.resolve_process_button.configure(state="disabled")
+                if was_connected:
+                    self.resolve_hint_label.configure(
+                        text="连接已中断：请确认 Resolve 仍在运行，然后重新打开“工作区 → 脚本 → Utility → 降噪助手”。"
+                    )
+                else:
+                    details = self.resolve_bridge.get_script_status().split("|", 1)
+                    if len(details) == 2:
+                        state, raw_stamp = details
+                        try:
+                            fresh = 0 <= time.time() - float(raw_stamp) <= 12
+                        except ValueError:
+                            fresh = False
+                        if fresh:
+                            explanations = {
+                                "starting": "Resolve 脚本已启动，正在建立桥接。",
+                                "owner_write_failed": "Resolve 脚本无法写入桥接邮箱。请重启降噪助手后再运行脚本。",
+                                "heartbeat_write_failed": "Resolve 脚本无法写入心跳文件。请检查本机应用数据目录权限。",
+                                "resolve_api_failed": "Resolve 脚本已运行，但无法初始化 Resolve API。请在 Resolve 控制台查看脚本错误。",
+                                "stopped": "Resolve 桥接脚本已停止，请重新运行菜单脚本。",
+                                "running": "Resolve 脚本正在运行，但桌面助手没有收到心跳。请重新运行脚本；若仍失败，请打开 Resolve 控制台查看脚本错误。",
+                            }
+                            detail = explanations.get(state)
+                            if detail:
+                                self.resolve_status_label.configure(text="脚本未连接", fg=self.RED)
+                                self.resolve_hint_label.configure(text=detail)
+        self.root.after(750, self._refresh_resolve_status)
+
+    def _scroll_with_mousewheel(self, event: tk.Event) -> str | None:
+        widget = self.root.winfo_containing(event.x_root, event.y_root)
+        while widget is not None and widget is not self.scroll_canvas:
+            widget = getattr(widget, "master", None)
+        if widget is self.scroll_canvas:
+            self.scroll_canvas.yview_scroll(-1 * int(event.delta / 120), "units")
+            return "break"
+        return None
+
+    def _update_resolve_output_hint(self, *_args) -> None:
+        selected = self.resolve_track_combo.current()
+        if not 0 <= selected < len(self.resolve_track_options):
+            return
+        source_index = int(self.resolve_track_options[selected].get("index") or 1)
+        output_index = source_index + 1
+        self.resolve_hint_label.configure(
+            text=f"降噪结果会放在 A{output_index}（紧跟所选 A{source_index} 音轨）。原音轨保持不变，可在 Resolve 中自行删留。"
+        )
+
+    def _open_cache_folder(self) -> None:
+        try:
+            retained = _cache_folder() / "已添加到时间线"
+            retained.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(_cache_folder()))
+        except OSError as exc:
+            self.resolve_hint_label.configure(text=f"无法打开缓存目录：{exc}")
+
+    def _open_resolve_mode(self) -> None:
+        if self.is_processing or self.resolve_request_pending:
+            return
+        self.root.attributes("-topmost", False)
+        self.resolve_mode_active = True
+        try:
+            if not self.resolve_bridge.script_is_current():
+                script_path = self.resolve_bridge.install_script()
+                self.resolve_status_label.configure(text="脚本已更新", fg="#e2b95b")
+                messagebox.showinfo(
+                    "DaVinci 脚本已安装或更新",
+                    "脚本已安装到 DaVinci Resolve。\n\n"
+                    "请重启 Resolve，再从“工作区 → 脚本 → Utility → 降噪助手”打开它。\n"
+                    "脚本启动后，本软件会自动读取当前时间线和音轨。\n\n"
+                    f"脚本位置：{script_path}",
+                    parent=self.root,
+                )
+                return
+            if not self.resolve_bridge.is_connected():
+                self.resolve_status_label.configure(text="请启动脚本", fg="#e2b95b")
+                self.resolve_hint_label.configure(
+                    text="未收到 Resolve 脚本心跳。请确认 Resolve 已打开项目，再运行“工作区 → 脚本 → Utility → 降噪助手”；保持本软件运行。"
+                )
+                return
+        except (OSError, ResolveBridgeError) as exc:
+            self.resolve_status_label.configure(text="连接失败", fg=self.RED)
+            self.resolve_hint_label.configure(text=f"连接失败：{exc}")
+            messagebox.showerror("Resolve 脚本安装失败", str(exc), parent=self.root)
+            return
+
+        self._request_resolve_timeline()
+
+    def _request_resolve_timeline(self) -> None:
+        if self.resolve_request_pending or self.is_processing:
+            return
+        self.resolve_request_pending = True
+        self.resolve_button.configure(state="disabled")
+        self.resolve_track_combo.configure(state="disabled")
+        self.resolve_process_button.configure(state="disabled")
+        self.resolve_status_label.configure(text="正在读取…", fg=self.TEXT)
+        self.worker = threading.Thread(target=self._fetch_resolve_timeline, daemon=True)
+        self.worker.start()
+
+    def _fetch_resolve_timeline(self) -> None:
+        try:
+            info = self.resolve_bridge.request("GetTimelineInfo", timeout=20)
+            self.output_queue.put(("resolve_info", info))
+        except Exception as exc:
+            self.output_queue.put(("resolve_fetch_failed", str(exc)))
+
+    def _update_resolve_timeline(self, info: dict) -> None:
+        self.resolve_timeline_info = info
+        tracks = info.get("audioTracks")
+        if not isinstance(tracks, list):
+            tracks = []
+        project_name = str(info.get("projectName") or "DaVinci Resolve")
+        timeline_name = str(info.get("timelineName") or "当前时间线")
+        self.resolve_timeline_label.configure(text=timeline_name)
+        if not tracks:
+            self.resolve_track_options = []
+            self.resolve_track_combo.configure(state="disabled", values=())
+            self.resolve_track_var.set("")
+            self.resolve_process_button.configure(state="disabled")
+            self.resolve_hint_label.configure(text=f"{project_name} / {timeline_name}：当前时间线没有音频轨道。")
+            return
+
+        previous_index = self.resolve_track_combo.current()
+        previous_track = self.resolve_track_options[previous_index] if 0 <= previous_index < len(self.resolve_track_options) else None
+        self.resolve_track_options = tracks
+        labels = []
+        for track in tracks:
+            index = int(track.get("index") or 0)
+            name = str(track.get("name") or f"音频 {index}")
+            suffix = "（已禁用）" if not track.get("enabled", True) else ""
+            labels.append(f"{name}{suffix}")
+        self.resolve_track_combo.configure(state="readonly", values=labels)
+        preferred = next((i for i, track in enumerate(tracks)
+                          if previous_track and int(track.get("index") or 0) == int(previous_track.get("index") or 0)), None)
+        if preferred is None:
+            preferred = next((i for i, track in enumerate(tracks)
+                              if int(track.get("index") or 0) == 1), 0)
+        preferred = int(preferred or 0)
+        self.resolve_track_combo.current(preferred)
+        self.resolve_process_button.configure(state="normal" if not self.is_processing else "disabled")
+        self._update_resolve_output_hint()
+
+    def _start_selected_resolve_processing(self) -> None:
+        if not self.resolve_timeline_info or not self.resolve_track_options:
+            self._open_resolve_mode()
+            return
+        selected = self.resolve_track_combo.current()
+        if not 0 <= selected < len(self.resolve_track_options):
+            messagebox.showinfo("选择处理音轨", "请先选择要处理的音轨。", parent=self.root)
+            return
+        self._start_resolve_processing(
+            int(self.resolve_track_options[selected]["index"]),
+            bool(self.resolve_range_var.get()),
+            self.resolve_timeline_info,
+        )
+
+    def _start_resolve_processing(
+        self, track_index: int, marked_range: bool, timeline_info: dict
+    ) -> None:
+        if self.is_processing:
+            return
+        self._save()
+        settings = dict(self.settings)
+        settings["strength"] = int(self.strength_var.get())
+        try:
+            ffmpeg_path(settings)
+            deep_filter_path(settings)
+        except ProcessError as exc:
+            messagebox.showerror("引擎未就绪", str(exc), parent=self.root)
+            return
+
+        self.is_processing = True
+        self.resolve_mode_active = True
+        self.resolve_button.configure(state="disabled")
+        self.resolve_track_combo.configure(state="disabled")
+        self.resolve_process_button.configure(state="disabled")
+        self.process_button.configure(state="disabled")
+        self.link_button.configure(state="disabled")
+        self._set_link_progress(None, "准备导出时间线音频")
+        self.status_var.set("正在从 DaVinci Resolve 导出音频…")
+        self.worker = threading.Thread(
+            target=self._process_resolve_timeline,
+            args=(track_index, marked_range, timeline_info, settings),
+            daemon=True,
+        )
+        self.worker.start()
+
+    def _process_resolve_timeline(
+        self, track_index: int, marked_range: bool, timeline_info: dict, settings: dict,
+    ) -> None:
+        def report(percent: int | None, stage: str) -> None:
+            self.output_queue.put(("resolve_progress", (percent, stage)))
+
+        try:
+            timeline_id = str(timeline_info.get("timelineId") or "")
+            project_id = str(timeline_info.get("projectId") or "")
+            timeline_name = str(timeline_info.get("timelineName") or "当前时间线")
+            if not timeline_id or not project_id:
+                raise ResolveBridgeError("没有取得 Resolve 项目和时间线标识，请点击“刷新时间线”后重试。")
+            job_id = uuid.uuid4().hex[:12]
+            job_folder = f"timeline_{time.strftime('%Y%m%d-%H%M%S')}_{job_id}"
+            output_dir = _cache_folder() / "DaVinciResolve" / job_folder
+            output_dir.mkdir(parents=True, exist_ok=True)
+            export = self.resolve_bridge.request(
+                "ExportAudio",
+                {
+                    "trackIndex": track_index,
+                    "timelineId": timeline_id,
+                    "projectId": project_id,
+                    "exportRange": "inout" if marked_range else "timeline",
+                    "outputDir": str(output_dir),
+                    "customName": "timeline_audio",
+                },
+                timeout=6 * 60 * 60,
+                progress=report,
+            )
+            exported_audio = Path(str(export.get("filePath") or ""))
+            if not exported_audio.is_file():
+                raise ProcessError("Resolve 导出完成，但找不到时间线音频文件。")
+
+            self.output_queue.put(("resolve_progress", (None, "正在降噪时间线音频")))
+            work_denoised_audio = output_dir / "denoised_audio.wav"
+            process_audio_file(exported_audio, work_denoised_audio, settings)
+            retained_dir = _cache_folder() / "Retained" / job_folder
+            retained_dir.mkdir(parents=True, exist_ok=True)
+            denoised_audio = retained_dir / "denoised_audio.wav"
+            shutil.copy2(work_denoised_audio, denoised_audio)
+
+            with wave.open(str(denoised_audio), "rb") as reader:
+                audio_seconds = reader.getnframes() / max(1, reader.getframerate())
+                channel_count = reader.getnchannels()
+            frame_rate = float(export.get("frameRate") or 24.0)
+            duration_frames = max(1, round(audio_seconds * frame_rate))
+            self.output_queue.put(("resolve_progress", (None, "正在将降噪音频放回时间线")))
+            imported = self.resolve_bridge.request(
+                "AddAudio",
+                {
+                    "filePath": str(denoised_audio),
+                    "timelineId": timeline_id,
+                    "projectId": project_id,
+                    "sourceTrackIndex": track_index,
+                    "recordFrame": int(export.get("markIn") or 0),
+                    "durationFrames": duration_frames,
+                    "audioTrackType": "mono" if channel_count == 1 else "stereo",
+                },
+                timeout=120,
+                progress=report,
+            )
+            self.output_queue.put(("resolve_done", {
+                "timelineName": timeline_name,
+                "sourceTrack": track_index,
+                "outputTrack": imported.get("trackIndex"),
+                "outputDir": str(output_dir),
+                "retainedDir": str(retained_dir),
+            }))
+        except Exception as exc:
+            self.output_queue.put(("resolve_failed", str(exc)))
+
     def exit_assistant(self) -> None:
+        self.resolve_bridge.clear_client()
         self.root.destroy()
 
     def _set_strength_from_event(self, event: tk.Event) -> None:
@@ -850,7 +1424,7 @@ class DenoiseAssistant:
 
     def _update_strength(self, _value: str = "") -> None:
         value = int(float(self.strength_var.get()))
-        self.strength_value_label.configure(text=f"{value}%")
+        self.strength_value_label.configure(text=f"{value} dB")
         self.settings["strength"] = value
         self._save()
         self._draw_strength_slider()
@@ -1084,7 +1658,71 @@ class DenoiseAssistant:
         try:
             while True:
                 kind, value = self.output_queue.get_nowait()
-                if kind == "status":
+                if kind == "resolve_info":
+                    self.resolve_request_pending = False
+                    self.resolve_button.configure(state="normal")
+                    self.resolve_status_label.configure(text="已连接", fg="#63d38a")
+                    self.status_var.set("已自动连接 DaVinci 当前时间线。")
+                    self._update_resolve_timeline(value)
+                elif kind == "resolve_fetch_failed":
+                    self.resolve_request_pending = False
+                    self.resolve_button.configure(state="normal")
+                    self.status_var.set("读取 DaVinci 时间线失败。")
+                    self.resolve_status_label.configure(text="读取失败", fg=self.RED)
+                    self.resolve_timeline_label.configure(text="读取时间线失败")
+                    self.resolve_hint_label.configure(text=f"Resolve 连接问题：{value}")
+                    self.resolve_timeline_info = None
+                    self.resolve_track_options = []
+                    self.resolve_track_combo.configure(state="disabled", values=("音频 1",))
+                    self.resolve_track_combo.current(0)
+                    self.resolve_track_var.set("音频 1")
+                    self.resolve_process_button.configure(state="disabled")
+                elif kind == "resolve_progress":
+                    percent, stage = value
+                    self.status_var.set(stage)
+                    self._set_link_progress(percent, stage)
+                elif kind == "resolve_done":
+                    self.is_processing = False
+                    self.resolve_mode_active = False
+                    self.resolve_button.configure(state="normal")
+                    self.resolve_track_combo.configure(
+                        state="readonly" if self.resolve_track_options else "disabled"
+                    )
+                    self.resolve_process_button.configure(
+                        state="normal" if self.resolve_track_options else "disabled"
+                    )
+                    self.process_button.configure(state="normal")
+                    self.link_button.configure(state="normal")
+                    if self.local_progressbar.cget("mode") == "indeterminate":
+                        self.local_progressbar.stop()
+                        self.local_progressbar.configure(mode="determinate", maximum=100, value=0)
+                    self.local_progressbar.configure(value=100)
+                    self.local_progress_label.configure(text="已送回 Resolve")
+                    self.status_var.set("DaVinci 时间线降噪完成。")
+                    self.resolve_hint_label.configure(
+                        text=f"已写回“{value.get('timelineName') or '当前时间线'}”的 A{value.get('outputTrack')}。原音轨保持不变，可在 Resolve 中自行删留。"
+                    )
+                elif kind == "resolve_failed":
+                    self.is_processing = False
+                    self.resolve_mode_active = False
+                    self.resolve_button.configure(state="normal")
+                    self.resolve_track_combo.configure(
+                        state="readonly" if self.resolve_track_options else "disabled"
+                    )
+                    self.resolve_process_button.configure(
+                        state="normal" if self.resolve_track_options else "disabled"
+                    )
+                    self.process_button.configure(state="normal")
+                    self.link_button.configure(state="normal")
+                    if self.local_progressbar.cget("mode") == "indeterminate":
+                        self.local_progressbar.stop()
+                        self.local_progressbar.configure(mode="determinate", maximum=100, value=0)
+                    self.local_progress_label.configure(text="Resolve 处理失败")
+                    self.status_var.set("DaVinci 时间线降噪失败。")
+                    self.resolve_status_label.configure(text="处理失败", fg=self.RED)
+                    self.resolve_hint_label.configure(text=f"DaVinci 处理问题：{value}")
+                    messagebox.showerror("DaVinci 时间线降噪失败", value, parent=self.root)
+                elif kind == "status":
                     self.status_var.set(value)
                     visible_status = value.split("：", 1)[0]
                     self.local_progress_label.configure(text=visible_status)
