@@ -439,7 +439,7 @@ local function export_audio(requestId, payload)
             ExportAudio = true,
             IsExportVideo = false,
             IsExportAudio = true,
-            AudioBitDepth = 24,
+            AudioBitDepth = 16,
             AudioSampleRate = 48000,
             SelectAllFrames = false,
             MarkIn = markIn,

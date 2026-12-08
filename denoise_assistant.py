@@ -636,6 +636,21 @@ def _prepare_wav(
     ])
 
 
+def _is_deepfilter_ready_wav(source: Path) -> bool:
+    """Return whether a WAV already matches the model's input format."""
+    try:
+        with wave.open(str(source), "rb") as reader:
+            return (
+                reader.getcomptype() == "NONE"
+                and reader.getframerate() == 48_000
+                and reader.getnchannels() == 2
+                and reader.getsampwidth() == 2
+                and reader.getnframes() > 0
+            )
+    except (OSError, EOFError, wave.Error):
+        return False
+
+
 def _run_deepfilter(source_wav: Path, output_dir: Path, settings: dict, strength: int) -> Path:
     binary = deep_filter_path(settings)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -698,7 +713,10 @@ def process_audio_file(source: Path, destination: Path, settings: dict) -> Path:
     with tempfile.TemporaryDirectory(prefix="denoise-") as work:
         workdir = Path(work)
         prepared = workdir / "source_48k.wav"
-        _prepare_wav(source, prepared, ffmpeg)
+        if _is_deepfilter_ready_wav(source):
+            prepared = source
+        else:
+            _prepare_wav(source, prepared, ffmpeg)
         filtered = _run_deepfilter_with_startup_context(prepared, workdir, settings, ffmpeg, strength)
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(filtered, destination)
@@ -937,6 +955,41 @@ class DenoiseAssistant:
         self.resolve_track_combo.pack(side="left", fill="x", expand=True)
         self.resolve_track_combo.current(0)
         self.resolve_track_combo.bind("<<ComboboxSelected>>", self._update_resolve_output_hint)
+
+        strength_row = tk.Frame(resolve_card, bg=self.PANEL)
+        strength_row.pack(fill="x", padx=8, pady=(3, 0))
+        self.strength_var = tk.IntVar(value=max(0, min(100, int(self.settings.get("strength", 75)))))
+        self.strength_label = tk.Label(strength_row, text="统一降噪强度", bg=self.PANEL, fg=self.TEXT,
+                                       font=("Microsoft YaHei UI", 9, "bold"))
+        self.strength_label.pack(side="left")
+        strength_stepper = tk.Frame(strength_row, bg=self.PANEL_ALT,
+                                    highlightbackground=self.BORDER, highlightthickness=1)
+        strength_stepper.pack(side="right", pady=1)
+        self._button(strength_stepper, "−", lambda: self._adjust_strength(-1), compact=True)\
+            .pack(side="left", padx=(2, 1), pady=2)
+        self.strength_value_label = tk.Label(strength_stepper, text="35 dB", width=6,
+                                             bg=self.PANEL_ALT, fg=self.TEXT,
+                                             font=("Microsoft YaHei UI", 9, "bold"))
+        self.strength_value_label.pack(side="left")
+        self._button(strength_stepper, "+", lambda: self._adjust_strength(1), compact=True)\
+            .pack(side="left", padx=(1, 2), pady=2)
+        strength_controls = tk.Frame(resolve_card, bg=self.PANEL)
+        strength_controls.pack(fill="x", padx=8, pady=(0, 0))
+        self.strength_canvas = tk.Canvas(strength_controls, height=32, bg=self.PANEL,
+                                        highlightthickness=0, bd=0, cursor="hand2", takefocus=True)
+        self.strength_canvas.pack(fill="x", expand=True)
+        self.strength_canvas.bind("<Configure>", lambda _event: self._draw_strength_slider())
+        self.strength_canvas.bind("<Button-1>", self._set_strength_from_event)
+        self.strength_canvas.bind("<B1-Motion>", self._set_strength_from_event)
+        self.strength_help_label = tk.Label(
+            resolve_card,
+            text="时间线与本地素材共用此强度；数值为最大衰减量（dB），越高降噪越强，可能削弱轻声。0 dB 不降噪。",
+            bg=self.PANEL, fg=self.MUTED, wraplength=345, justify="left",
+            font=("Microsoft YaHei UI", 8),
+        )
+        self.strength_help_label.pack(anchor="w", padx=8, pady=(0, 2))
+        self._update_strength()
+
         if self.resolve_setup_error:
             resolve_hint = f"Resolve 连接设置失败：{self.resolve_setup_error}"
             resolve_hint_color = self.RED
@@ -997,39 +1050,6 @@ class DenoiseAssistant:
         self.engine_status = tk.Label(engine_card, text="", bg=self.PANEL, fg=self.MUTED, justify="left",
                                       wraplength=345, font=("Microsoft YaHei UI", 9))
         self.engine_status.pack(anchor="w", padx=8, pady=(2, 2))
-
-        strength_row = tk.Frame(engine_card, bg=self.PANEL)
-        strength_row.pack(fill="x", padx=8, pady=(0, 1))
-        self.strength_var = tk.IntVar(value=max(0, min(100, int(self.settings.get("strength", 75)))))
-        self.strength_label = tk.Label(strength_row, text="降噪上限", bg=self.PANEL, fg=self.TEXT,
-                                       font=("Microsoft YaHei UI", 9, "bold"))
-        self.strength_label.pack(side="left")
-        strength_stepper = tk.Frame(strength_row, bg=self.PANEL_ALT,
-                                    highlightbackground=self.BORDER, highlightthickness=1)
-        strength_stepper.pack(side="right", pady=1)
-        self._button(strength_stepper, "−", lambda: self._adjust_strength(-1), compact=True)\
-            .pack(side="left", padx=(2, 1), pady=2)
-        self.strength_value_label = tk.Label(strength_stepper, text="35 dB", width=6,
-                                             bg=self.PANEL_ALT, fg=self.TEXT,
-                                             font=("Microsoft YaHei UI", 9, "bold"))
-        self.strength_value_label.pack(side="left")
-        self._button(strength_stepper, "+", lambda: self._adjust_strength(1), compact=True)\
-            .pack(side="left", padx=(1, 2), pady=2)
-        strength_controls = tk.Frame(engine_card, bg=self.PANEL)
-        strength_controls.pack(fill="x", padx=8, pady=(0, 1))
-        self.strength_canvas = tk.Canvas(strength_controls, height=32, bg=self.PANEL,
-                                        highlightthickness=0, bd=0, cursor="hand2", takefocus=True)
-        self.strength_canvas.pack(fill="x", expand=True)
-        self.strength_canvas.bind("<Configure>", lambda _event: self._draw_strength_slider())
-        self.strength_canvas.bind("<Button-1>", self._set_strength_from_event)
-        self.strength_canvas.bind("<B1-Motion>", self._set_strength_from_event)
-        self.strength_help_label = tk.Label(
-            engine_card, text="数值是最大衰减量（dB）；越高降噪越强，可能削弱轻声。0 dB 不降噪。",
-            bg=self.PANEL, fg=self.MUTED, wraplength=345, justify="left",
-            font=("Microsoft YaHei UI", 8),
-        )
-        self.strength_help_label.pack(anchor="w", padx=8, pady=(0, 1))
-        self._update_strength()
 
         self.auto_close_var = tk.BooleanVar(value=True)
         tk.Checkbutton(engine_card, text="处理完成后收起助手", variable=self.auto_close_var,
@@ -1332,12 +1352,10 @@ class DenoiseAssistant:
                 raise ProcessError("Resolve 导出完成，但找不到时间线音频文件。")
 
             self.output_queue.put(("resolve_progress", (None, "正在降噪时间线音频")))
-            work_denoised_audio = output_dir / "denoised_audio.wav"
-            process_audio_file(exported_audio, work_denoised_audio, settings)
             retained_dir = _cache_folder() / "Retained" / job_folder
             retained_dir.mkdir(parents=True, exist_ok=True)
             denoised_audio = retained_dir / "denoised_audio.wav"
-            shutil.copy2(work_denoised_audio, denoised_audio)
+            process_audio_file(exported_audio, denoised_audio, settings)
 
             with wave.open(str(denoised_audio), "rb") as reader:
                 audio_seconds = reader.getnframes() / max(1, reader.getframerate())
@@ -1437,7 +1455,7 @@ class DenoiseAssistant:
         elif "DeepFilterNet" in self.engine_var.get():
             binary = str(self.settings.get("deep_filter", "")).strip() or find_program(("deep-filter", "deep_filter"), "deep-filter.exe")
             if binary and Path(binary).is_file():
-                self.engine_status.configure(text="人声优先，适合持续环境底噪。DeepFilterNet 已就绪。", fg=self.GREEN)
+                self.engine_status.configure(text="人声优先，适合持续环境底噪。DeepFilterNet CPU 引擎已就绪。", fg=self.GREEN)
             else:
                 self.engine_status.configure(text="人声优先，适合持续环境底噪。请在“引擎设置”中选择 deep-filter.exe。", fg=self.MUTED)
         self._save()
