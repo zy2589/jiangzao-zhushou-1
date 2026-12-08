@@ -2,6 +2,10 @@
 
 Windows 本地音频与视频降噪工具，支持独立处理素材，也支持通过 DaVinci Resolve 脚本处理时间线音频。降噪在本机完成；使用链接下载时，软件会连接你提供的站点。
 
+## 下载
+
+[下载 Windows x64 单文件版](https://github.com/zy2589/jiangzao-zhushou-1/releases/latest/download/DenoiseAssistant-Windows-x64.exe) · [SHA-256 校验文件](https://github.com/zy2589/jiangzao-zhushou-1/releases/latest/download/DenoiseAssistant-Windows-x64.exe.sha256)
+
 ## DaVinci Resolve 时间线降噪
 
 1. 打开 Resolve 项目并启动新版 `dist\降噪助手.exe`。
