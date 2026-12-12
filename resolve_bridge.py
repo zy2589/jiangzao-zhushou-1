@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 import threading
 import time
@@ -68,7 +69,7 @@ def _restore_lua_bytes(value):
         try:
             return encoded.decode("utf-8")
         except UnicodeDecodeError:
-            return encoded.decode("mbcs", errors="replace")
+            return encoded.decode("mbcs" if sys.platform == "win32" else "utf-8", errors="replace")
     if isinstance(value, list):
         return [_restore_lua_bytes(item) for item in value]
     if isinstance(value, dict):
@@ -80,8 +81,13 @@ class ResolveBridge:
     """File-mailbox bridge shared by the desktop app and its Resolve Lua script."""
 
     def __init__(self) -> None:
-        local_app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-        self.directory = local_app_data / "DenoiseAssistant" / "ResolveBridge"
+        if sys.platform == "win32":
+            data_root = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        elif sys.platform == "darwin":
+            data_root = Path.home() / "Library" / "Application Support"
+        else:
+            data_root = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+        self.directory = data_root / "DenoiseAssistant" / "ResolveBridge"
         self.directory.mkdir(parents=True, exist_ok=True)
         self.request_path = self.directory / "request.lua"
         self.response_path = self.directory / "response.json"
@@ -96,13 +102,27 @@ class ResolveBridge:
 
     @property
     def script_source(self) -> Path:
-        return Path(__file__).resolve().parent / "resolve_integration" / "降噪助手.lua"
+        roots = [Path(__file__).resolve().parent]
+        if hasattr(sys, "_MEIPASS"):
+            roots.append(Path(sys._MEIPASS))
+        if getattr(sys, "frozen", False):
+            executable_dir = Path(sys.executable).resolve().parent
+            roots.extend((executable_dir, executable_dir.parent / "Resources"))
+        candidates = [root / "resolve_integration" / "降噪助手.lua" for root in dict.fromkeys(roots)]
+        return next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
 
     @property
     def installed_script_path(self) -> Path:
-        roaming = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
-        return (roaming / "Blackmagic Design" / "DaVinci Resolve" / "Support" /
-                "Fusion" / "Scripts" / "Utility" / "降噪助手.lua")
+        if sys.platform == "darwin":
+            support = Path.home() / "Library" / "Application Support"
+            return (support / "Blackmagic Design" / "DaVinci Resolve" / "Fusion" /
+                    "Scripts" / "Utility" / "降噪助手-修复版.lua")
+        if sys.platform == "win32":
+            roaming = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+            return (roaming / "Blackmagic Design" / "DaVinci Resolve" / "Support" /
+                    "Fusion" / "Scripts" / "Utility" / "降噪助手-修复版.lua")
+        return (Path.home() / ".local" / "share" / "DaVinciResolve" / "Fusion" /
+                "Scripts" / "Utility" / "降噪助手-修复版.lua")
 
     @property
     def legacy_console_script_path(self) -> Path:
@@ -119,8 +139,21 @@ class ResolveBridge:
         launch_marker = "__DENOISE_LAUNCH_COMMAND__"
         if launch_marker not in template:
             raise ResolveBridgeError("Resolve 脚本模板缺少桌面助手启动标记。")
-        if getattr(sys, "frozen", False):
-            command = f'start "" "{Path(sys.executable)}"'
+        if sys.platform == "darwin":
+            if getattr(sys, "frozen", False):
+                executable = Path(sys.executable).resolve()
+                app_bundle = next((parent for parent in executable.parents if parent.suffix == ".app"), None)
+                if app_bundle is None:
+                    raise ResolveBridgeError("无法确定降噪助手的 macOS 应用路径。")
+                command = f"/usr/bin/open -a {shlex.quote(str(app_bundle))}"
+            else:
+                launcher = Path(__file__).resolve().parent / "launch_assistant.pyw"
+                command = ("nohup " + shlex.join([sys.executable, str(launcher)])
+                           + " >/dev/null 2>&1 &")
+        elif getattr(sys, "frozen", False):
+            stable_launcher = Path(os.environ.get("DENOISE_ASSISTANT_LAUNCHER", ""))
+            executable = stable_launcher if stable_launcher.is_file() else Path(sys.executable)
+            command = f'start "" "{executable}"'
         else:
             pythonw = Path(sys.executable).with_name("pythonw.exe")
             executable = pythonw if pythonw.is_file() else Path(sys.executable)

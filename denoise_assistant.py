@@ -25,9 +25,19 @@ from typing import Callable
 
 from resolve_bridge import ResolveBridge, ResolveBridgeError
 
+APP_NAME = "降噪助手"
 APP_DIR = Path(__file__).resolve().parent
 SOFTWARE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR
-APP_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "DenoiseAssistant"
+if sys.platform == "win32":
+    APP_DATA_ROOT = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    CONFIG_ROOT = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+elif sys.platform == "darwin":
+    APP_DATA_ROOT = Path.home() / "Library" / "Application Support"
+    CONFIG_ROOT = APP_DATA_ROOT
+else:
+    APP_DATA_ROOT = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    CONFIG_ROOT = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+APP_DATA_DIR = APP_DATA_ROOT / "DenoiseAssistant"
 APP_CACHE_DIR = APP_DATA_DIR / "Cache"
 VENDOR_DIR = APP_DIR / "vendor_new"
 if str(VENDOR_DIR) not in sys.path:
@@ -37,8 +47,7 @@ import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
-APP_NAME = "降噪助手"
-CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / "DenoiseAssistant"
+CONFIG_DIR = CONFIG_ROOT / "DenoiseAssistant"
 CONFIG_FILE = CONFIG_DIR / "settings.json"
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".mts", ".m2ts", ".ts", ".mxf", ".mpeg", ".mpg", ".wmv", ".3gp"}
 AUDIO_EXTS = {".wav", ".wave", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".aiff", ".aif", ".mka"}
@@ -247,14 +256,60 @@ class RoundedButton(tk.Canvas):
 
 
 def find_program(names: tuple[str, ...], bundled_name: str) -> str:
-    bundled = APP_DIR / "tools" / bundled_name
-    if getattr(sys, "frozen", False) and bundled.is_file():
-        return str(bundled)
+    preferred_name = Path(bundled_name).name
+    if sys.platform != "win32" and preferred_name.lower().endswith(".exe"):
+        preferred_name = preferred_name[:-4]
+    roots = [APP_DIR, Path(getattr(sys, "_MEIPASS", APP_DIR))]
+    if getattr(sys, "frozen", False):
+        roots.append(Path(sys.executable).resolve().parent)
+    for root in tuple(roots):
+        roots.extend((root / "_internal", root.parent / "Resources", root.parent / "Resources" / "_internal"))
+    candidates = [root / "tools" / preferred_name for root in dict.fromkeys(roots)]
+    if preferred_name != bundled_name:
+        candidates.extend(root / "tools" / bundled_name for root in dict.fromkeys(roots))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+
+    # Source launches (including start_assistant.vbs) do not have PyInstaller's
+    # temporary _internal directory as APP_DIR. Reuse tools extracted by the
+    # installed one-file app so local processing and Resolve share one runtime.
+    runtime_root = APP_DATA_DIR / "Runtime"
+    try:
+        runtime_dirs = sorted(
+            (path for path in runtime_root.iterdir() if path.is_dir()),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        runtime_dirs = []
+    for runtime_dir in runtime_dirs:
+        for relative in (Path("_internal") / "tools" / preferred_name, Path("tools") / preferred_name):
+            candidate = runtime_dir / relative
+            if candidate.is_file():
+                return str(candidate)
+
     for name in names:
         found = shutil.which(name)
         if found:
             return found
-    return str(bundled) if bundled.is_file() else ""
+        if sys.platform == "darwin" and "/" not in name:
+            for homebrew_path in (Path("/opt/homebrew/bin") / name, Path("/usr/local/bin") / name,
+                                  Path("/opt/local/bin") / name):
+                if homebrew_path.is_file():
+                    return str(homebrew_path)
+    return ""
+
+
+def configured_program(settings: dict, key: str, names: tuple[str, ...], bundled_name: str) -> str:
+    configured = str(settings.get(key, "")).strip()
+    if configured and Path(configured).is_file():
+        return configured
+    detected = find_program(names, bundled_name)
+    # Replace stale saved paths so the UI and subsequent runs use the recovered
+    # executable instead of repeatedly reporting a moved Runtime directory.
+    settings[key] = detected
+    return detected
 
 
 def default_settings() -> dict:
@@ -268,18 +323,23 @@ def default_settings() -> dict:
 
 def load_settings() -> dict:
     settings = default_settings()
+    saved = {}
     try:
-        saved = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        loaded = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        saved = loaded if isinstance(loaded, dict) else {}
         if isinstance(saved, dict):
             settings.update(saved)
     except (OSError, json.JSONDecodeError):
         pass
-    if getattr(sys, "frozen", False):
-        # One-file bundles unpack to a new temporary directory each launch.
-        # Ignore any saved paths from a previous app installation and use the
-        # copies shipped inside this executable.
-        settings["ffmpeg"] = str(APP_DIR / "tools" / "ffmpeg.exe")
-        settings["deep_filter"] = str(APP_DIR / "tools" / "deep-filter.exe")
+    settings["ffmpeg"] = configured_program(settings, "ffmpeg", ("ffmpeg",), "ffmpeg.exe")
+    settings["deep_filter"] = configured_program(
+        settings, "deep_filter", ("deep-filter", "deep_filter"), "deep-filter.exe"
+    )
+    if saved and any(saved.get(key) != settings[key] for key in ("ffmpeg", "deep_filter")):
+        try:
+            save_settings(settings)
+        except OSError:
+            pass
     settings.pop("output_dir", None)
     return settings
 
@@ -316,25 +376,24 @@ def run_command(args: list[str], *, timeout: int | None = None) -> subprocess.Co
 
 
 def ffmpeg_path(settings: dict) -> str:
-    bundled = APP_DIR / "tools" / "ffmpeg.exe"
-    if getattr(sys, "frozen", False) and bundled.is_file():
-        return str(bundled)
-    path = str(settings.get("ffmpeg", "")).strip() or find_program(("ffmpeg",), "ffmpeg.exe")
-    if not path or not Path(path).is_file():
-        raise ProcessError("没有找到 ffmpeg.exe。请在“引擎设置”中选择 ffmpeg.exe。")
+    path = configured_program(settings, "ffmpeg", ("ffmpeg",), "ffmpeg.exe")
+    if not path:
+        program = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+        raise ProcessError(f"没有找到 {program}。请安装 FFmpeg 或在“引擎设置”中选择它。")
     return path
 
 
 def ffprobe_path(settings: dict) -> str:
-    bundled = APP_DIR / "tools" / "ffprobe.exe"
-    if getattr(sys, "frozen", False) and bundled.is_file():
-        return str(bundled)
-    sibling = Path(ffmpeg_path(settings)).with_name("ffprobe.exe")
+    probe_name = "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
+    bundled = find_program(("ffprobe.exe", "ffprobe"), probe_name)
+    if bundled:
+        return bundled
+    sibling = Path(ffmpeg_path(settings)).with_name(probe_name)
     if sibling.is_file():
         return str(sibling)
-    path = shutil.which("ffprobe.exe") or shutil.which("ffprobe")
+    path = shutil.which(probe_name) or shutil.which("ffprobe.exe") or shutil.which("ffprobe")
     if not path or not Path(path).is_file():
-        raise ProcessError("没有找到 ffprobe.exe，无法保留原视频的音画起始偏移。")
+        raise ProcessError(f"没有找到 {probe_name}，无法保留原视频的音画起始偏移。")
     return path
 
 
@@ -378,31 +437,36 @@ def _media_audio_video_timing(source: Path, settings: dict) -> tuple[float, floa
 
 
 def deep_filter_path(settings: dict) -> str:
-    bundled = APP_DIR / "tools" / "deep-filter.exe"
-    if getattr(sys, "frozen", False) and bundled.is_file():
-        return str(bundled)
-    path = str(settings.get("deep_filter", "")).strip() or find_program(("deep-filter", "deep_filter"), "deep-filter.exe")
-    if not path or not Path(path).is_file():
-        raise ProcessError("没有找到 DeepFilterNet 命令行程序。请在“引擎设置”中选择 deep-filter.exe。")
+    path = configured_program(
+        settings, "deep_filter", ("deep-filter", "deep_filter"), "deep-filter.exe"
+    )
+    if not path:
+        program = "deep-filter.exe" if sys.platform == "win32" else "deep-filter"
+        raise ProcessError(f"没有找到 DeepFilterNet 命令行程序。请在“引擎设置”中选择 {program}。")
     return path
 
 
 def yt_dlp_path() -> str:
-    for path in (APP_DIR / "tools" / "yt-dlp.exe", APP_DIR / "build" / "dependencies" / "yt-dlp.exe"):
-        if path.is_file():
-            return str(path)
-    found = shutil.which("yt-dlp.exe") or shutil.which("yt-dlp")
+    bundled_name = "yt-dlp.exe" if sys.platform == "win32" else "yt-dlp_macos"
+    found = find_program(("yt-dlp.exe", "yt-dlp", "yt-dlp_macos"), bundled_name)
     if found:
         return found
-    raise ProcessError("没有找到内置网页下载器 yt-dlp.exe。")
+    program = "yt-dlp.exe" if sys.platform == "win32" else "yt-dlp"
+    raise ProcessError(f"没有找到网页下载器 {program}。")
 
 
 def deno_path() -> str:
-    for path in (APP_DIR / "tools" / "deno.exe", APP_DIR / "build" / "dependencies" / "deno.exe"):
-        if path.is_file():
-            return str(path)
-    found = shutil.which("deno.exe") or shutil.which("deno")
-    return found or ""
+    bundled_name = "deno.exe" if sys.platform == "win32" else "deno"
+    return find_program(("deno.exe", "deno"), bundled_name)
+
+
+def open_in_file_manager(path: Path) -> None:
+    if sys.platform == "win32":
+        os.startfile(str(path))
+        return
+    command = ["open", str(path)] if sys.platform == "darwin" else ["xdg-open", str(path)]
+    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, close_fds=True)
 
 
 def unique_output_path(source: Path, output_dir: Path, suffix: str, extension: str | None = None) -> Path:
@@ -723,6 +787,166 @@ def process_audio_file(source: Path, destination: Path, settings: dict) -> Path:
     return destination
 
 
+def _extract_resolve_segments(
+    source_wav: Path,
+    segments: list[dict],
+    export_start_frame: int,
+    frame_rate: float,
+    output_dir: Path,
+) -> tuple[list[Path], list[dict]]:
+    if frame_rate <= 0:
+        raise ProcessError("Resolve 返回的时间线帧率无效。")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    outputs: list[Path] = []
+    active_segments: list[dict] = []
+    try:
+        with wave.open(str(source_wav), "rb") as reader:
+            if reader.getcomptype() != "NONE":
+                raise ProcessError("Resolve 导出的时间线 WAV 不是未压缩 PCM。")
+            sample_rate = reader.getframerate()
+            total_samples = reader.getnframes()
+            channels = reader.getnchannels()
+            sample_width = reader.getsampwidth()
+            bytes_per_frame = channels * sample_width
+            if sample_rate <= 0 or total_samples <= 0 or bytes_per_frame <= 0:
+                raise ProcessError("Resolve 导出的时间线 WAV 为空或格式无效。")
+
+            for index, segment in enumerate(segments, start=1):
+                start_frame = int(segment.get("startFrame") or 0)
+                duration_frames = int(segment.get("durationFrames") or 0)
+                if duration_frames < 1:
+                    raise ProcessError(f"第 {index} 段音频的时间线时长无效。")
+                relative_start = max(0, start_frame - int(export_start_frame))
+                relative_end = relative_start + duration_frames
+                first_sample = round(relative_start * sample_rate / frame_rate)
+                last_sample = round(relative_end * sample_rate / frame_rate)
+                first_sample = max(0, min(total_samples, first_sample))
+                last_sample = max(first_sample, min(total_samples, last_sample))
+                if last_sample <= first_sample:
+                    raise ProcessError(f"第 {index} 段音频超出 Resolve 导出范围。")
+
+                reader.setpos(first_sample)
+                audio = reader.readframes(last_sample - first_sample)
+                if len(audio) < (last_sample - first_sample) * bytes_per_frame:
+                    raise ProcessError(f"第 {index} 段 WAV 数据不完整。")
+                if sample_width == 1:
+                    is_silent = audio.count(b"\x80") == len(audio)
+                else:
+                    is_silent = audio.count(b"\x00") == len(audio)
+                if is_silent:
+                    continue
+                destination = output_dir / f"source_{index:03d}.wav"
+                with wave.open(str(destination), "wb") as writer:
+                    writer.setnchannels(channels)
+                    writer.setsampwidth(sample_width)
+                    writer.setframerate(sample_rate)
+                    writer.writeframes(audio)
+                outputs.append(destination)
+                active_segments.append(segment)
+    except (OSError, EOFError, wave.Error) as exc:
+        raise ProcessError(f"无法从 Resolve WAV 中提取启用的片段：{exc}") from exc
+    return outputs, active_segments
+
+
+def process_audio_files(sources: list[Path], destinations: list[Path], settings: dict) -> list[Path]:
+    """Denoise independent clips in one DeepFilterNet process."""
+    if not sources or len(sources) != len(destinations):
+        raise ProcessError("批量降噪的音频片段列表无效。")
+    ffmpeg = ffmpeg_path(settings)
+    strength = max(0, min(100, int(settings.get("strength", 75))))
+    with tempfile.TemporaryDirectory(prefix="denoise-batch-") as work:
+        workdir = Path(work)
+        prepared_sources: list[Path] = []
+        for index, source in enumerate(sources, start=1):
+            if not source.is_file():
+                raise ProcessError(f"找不到第 {index} 段导出 WAV。")
+            if _is_deepfilter_ready_wav(source):
+                prepared_sources.append(source)
+            else:
+                prepared = workdir / f"prepared_{index:03d}.wav"
+                _prepare_wav(source, prepared, ffmpeg)
+                prepared_sources.append(prepared)
+
+        if strength == 0:
+            for source, destination in zip(prepared_sources, destinations):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+            return destinations
+
+        prerolls: list[Path] = []
+        alignment: list[tuple[int, int]] = []
+        for index, source in enumerate(prepared_sources, start=1):
+            with wave.open(str(source), "rb") as reader:
+                sample_rate = reader.getframerate()
+                total_frames = reader.getnframes()
+            if sample_rate <= 0 or total_frames <= 0:
+                raise ProcessError(f"第 {index} 段音频为空或格式无效。")
+
+            preroll_frames = min(sample_rate, total_frames)
+            preroll_input = workdir / f"segment_{index:03d}_with_startup_context.wav"
+            preroll_filter = (
+                f"[0:a]atrim=start_sample=0:end_sample={preroll_frames},"
+                "asetpts=PTS-STARTPTS[context];"
+                "[0:a]asetpts=PTS-STARTPTS[source];"
+                "[context][source]concat=n=2:v=0:a=1[out]"
+            )
+            run_command([
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
+                "-filter_complex", preroll_filter, "-map", "[out]", "-ar", str(sample_rate),
+                "-ac", "2", "-c:a", "pcm_s16le", str(preroll_input),
+            ])
+            prerolls.append(preroll_input)
+            alignment.append((preroll_frames, total_frames))
+
+        binary = deep_filter_path(settings)
+        attenuation_limit_db = max(0, min(100, int(strength)))
+        for batch_start in range(0, len(prerolls), 100):
+            batch = prerolls[batch_start:batch_start + 100]
+            output_dir = workdir / f"deepfilter_batch_{batch_start // 100 + 1:03d}"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            run_command([
+                binary, "-D", "-a", str(attenuation_limit_db), "-o", str(output_dir),
+                *(str(path) for path in batch),
+            ])
+            outputs = list(output_dir.glob("*.wav"))
+            if len(outputs) != len(batch):
+                raise ProcessError(
+                    f"DeepFilterNet 处理了 {len(outputs)}/{len(batch)} 段音频。"
+                )
+
+            remaining = set(outputs)
+            by_mtime = sorted(outputs, key=lambda path: (path.stat().st_mtime_ns, path.name))
+            for local_index, preroll_input in enumerate(batch):
+                global_index = batch_start + local_index
+                matching = [
+                    path for path in remaining
+                    if preroll_input.stem.casefold() in path.stem.casefold()
+                ]
+                enhanced = matching[0] if matching else next(
+                    (path for path in by_mtime if path in remaining), None
+                )
+                if enhanced is None:
+                    raise ProcessError(f"找不到第 {global_index + 1} 段降噪结果。")
+                remaining.remove(enhanced)
+
+                preroll_frames, total_frames = alignment[global_index]
+                with wave.open(str(prepared_sources[global_index]), "rb") as reader:
+                    sample_rate = reader.getframerate()
+                aligned = workdir / f"filtered_aligned_{global_index + 1:03d}.wav"
+                expected_end = preroll_frames + total_frames
+                run_command([
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(enhanced),
+                    "-af",
+                    f"apad=whole_len={expected_end},atrim=start_sample={preroll_frames}:"
+                    f"end_sample={expected_end},asetpts=PTS-STARTPTS",
+                    "-ar", str(sample_rate), "-ac", "2", "-c:a", "pcm_s16le", str(aligned),
+                ])
+                destination = destinations[global_index]
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(aligned, destination)
+    return destinations
+
+
 def process_video_file(source: Path, destination: Path, settings: dict) -> Path:
     ffmpeg = ffmpeg_path(settings)
     audio_offset, source_audio_duration = _media_audio_video_timing(source, settings)
@@ -994,12 +1218,14 @@ class DenoiseAssistant:
             resolve_hint = f"Resolve 连接设置失败：{self.resolve_setup_error}"
             resolve_hint_color = self.RED
         elif self.resolve_script_updated:
-            resolve_hint = "已自动更新 Resolve 脚本。回到 Resolve 再运行“工作区 → 脚本 → Utility → 降噪助手”；首次安装后菜单未刷新时重启 Resolve。"
+            resolve_hint = "已自动更新 Resolve 脚本。回到 Resolve 再运行“工作区 → 脚本 → Utility → 降噪助手-修复版”；菜单未刷新时重启 Resolve。"
             resolve_hint_color = "#e2b95b"
         else:
             watcher_state = self.resolve_bridge.get_watcher_status()
-            resolve_hint = "在 Resolve 运行“工作区 → 脚本 → Utility → 降噪助手”，后台监听器会自动打开本软件并连接时间线。"
-            if watcher_state == "disabled":
+            resolve_hint = "在 Resolve 运行“工作区 → 脚本 → Utility → 降噪助手-修复版”，后台监听器会自动打开本软件并连接时间线。"
+            if sys.platform == "darwin":
+                resolve_hint = "在 Resolve 运行“工作区 → 脚本 → Utility → 降噪助手-修复版”；若助手未自动打开，请先手动启动本软件。"
+            elif watcher_state == "disabled":
                 resolve_hint = "Resolve 自动启动监听器已关闭。请先打开本软件，再运行 Resolve 菜单脚本。可用“降噪助手.exe --enable-watcher”重新启用。"
             elif watcher_state == "session_only":
                 resolve_hint += "（本次登录内可用；请检查 Windows 启动项权限。）"
@@ -1135,7 +1361,7 @@ class DenoiseAssistant:
                 self.resolve_process_button.configure(state="disabled")
                 if was_connected:
                     self.resolve_hint_label.configure(
-                        text="连接已中断：请确认 Resolve 仍在运行，然后重新打开“工作区 → 脚本 → Utility → 降噪助手”。"
+                        text="连接已中断：请确认 Resolve 仍在运行，然后重新打开“工作区 → 脚本 → Utility → 降噪助手-修复版”。"
                     )
                 else:
                     details = self.resolve_bridge.get_script_status().split("|", 1)
@@ -1183,7 +1409,7 @@ class DenoiseAssistant:
         try:
             retained = _cache_folder() / "已添加到时间线"
             retained.mkdir(parents=True, exist_ok=True)
-            os.startfile(str(_cache_folder()))
+            open_in_file_manager(_cache_folder())
         except OSError as exc:
             self.resolve_hint_label.configure(text=f"无法打开缓存目录：{exc}")
 
@@ -1199,7 +1425,7 @@ class DenoiseAssistant:
                 messagebox.showinfo(
                     "DaVinci 脚本已安装或更新",
                     "脚本已安装到 DaVinci Resolve。\n\n"
-                    "请重启 Resolve，再从“工作区 → 脚本 → Utility → 降噪助手”打开它。\n"
+                    "请重启 Resolve，再从“工作区 → 脚本 → Utility → 降噪助手-修复版”打开它。\n"
                     "脚本启动后，本软件会自动读取当前时间线和音轨。\n\n"
                     f"脚本位置：{script_path}",
                     parent=self.root,
@@ -1208,7 +1434,7 @@ class DenoiseAssistant:
             if not self.resolve_bridge.is_connected():
                 self.resolve_status_label.configure(text="请启动脚本", fg="#e2b95b")
                 self.resolve_hint_label.configure(
-                    text="未收到 Resolve 脚本心跳。请确认 Resolve 已打开项目，再运行“工作区 → 脚本 → Utility → 降噪助手”；保持本软件运行。"
+                    text="未收到 Resolve 脚本心跳。请确认 Resolve 已打开项目，再运行“工作区 → 脚本 → Utility → 降噪助手-修复版”；保持本软件运行。"
                 )
                 return
         except (OSError, ResolveBridgeError) as exc:
@@ -1309,8 +1535,8 @@ class DenoiseAssistant:
         self.resolve_process_button.configure(state="disabled")
         self.process_button.configure(state="disabled")
         self.link_button.configure(state="disabled")
-        self._set_link_progress(None, "准备导出时间线音频")
-        self.status_var.set("正在从 DaVinci Resolve 导出音频…")
+        self._set_link_progress(None, "正在读取启用片段")
+        self.status_var.set("正在导出时间线音频…")
         self.worker = threading.Thread(
             target=self._process_resolve_timeline,
             args=(track_index, marked_range, timeline_info, settings),
@@ -1347,31 +1573,65 @@ class DenoiseAssistant:
                 timeout=6 * 60 * 60,
                 progress=report,
             )
+            exported_clips = export.get("clips")
+            if not isinstance(exported_clips, list) or not exported_clips:
+                raise ProcessError("所选范围内没有启用的音频片段可供降噪。")
             exported_audio = Path(str(export.get("filePath") or ""))
             if not exported_audio.is_file():
                 raise ProcessError("Resolve 导出完成，但找不到时间线音频文件。")
 
-            self.output_queue.put(("resolve_progress", (None, "正在降噪时间线音频")))
             retained_dir = _cache_folder() / "Retained" / job_folder
             retained_dir.mkdir(parents=True, exist_ok=True)
-            denoised_audio = retained_dir / "denoised_audio.wav"
-            process_audio_file(exported_audio, denoised_audio, settings)
+            self.output_queue.put((
+                "resolve_progress",
+                (None, f"正在提取并批量降噪 {len(exported_clips)} 段有效音频"),
+            ))
+            with tempfile.TemporaryDirectory(prefix="resolve-audio-segments-") as segment_work:
+                source_clips, active_clips = _extract_resolve_segments(
+                    exported_audio,
+                    exported_clips,
+                    int(export.get("markIn") or 0),
+                    float(export.get("frameRate") or 24.0),
+                    Path(segment_work),
+                )
+                if not source_clips:
+                    raise ProcessError("所选范围内的片段都是静音或空白，已跳过降噪。")
+                self.output_queue.put((
+                    "resolve_progress",
+                    (None, f"检测到 {len(active_clips)} 段有声音，正在批量降噪"),
+                ))
+                denoised_paths = [
+                    retained_dir / f"denoised_{index:03d}.wav"
+                    for index in range(1, len(source_clips) + 1)
+                ]
+                process_audio_files(source_clips, denoised_paths, settings)
 
-            with wave.open(str(denoised_audio), "rb") as reader:
-                audio_seconds = reader.getnframes() / max(1, reader.getframerate())
-                channel_count = reader.getnchannels()
-            frame_rate = float(export.get("frameRate") or 24.0)
-            duration_frames = max(1, round(audio_seconds * frame_rate))
-            self.output_queue.put(("resolve_progress", (None, "正在将降噪音频放回时间线")))
+            denoised_clips = []
+            for index, (clip, denoised_audio) in enumerate(zip(active_clips, denoised_paths), start=1):
+                duration_frames = int(clip.get("durationFrames") or 0)
+                record_frame = int(clip.get("startFrame") or 0)
+                if duration_frames < 1:
+                    raise ProcessError(f"第 {index} 段音频的时间线时长无效。")
+                with wave.open(str(denoised_audio), "rb") as reader:
+                    channel_count = reader.getnchannels()
+                denoised_clips.append({
+                    "filePath": str(denoised_audio),
+                    "recordFrame": record_frame,
+                    "durationFrames": duration_frames,
+                })
+
+            try:
+                exported_audio.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.output_queue.put(("resolve_progress", (None, "正在将降噪片段放回原时间位置")))
             imported = self.resolve_bridge.request(
                 "AddAudio",
                 {
-                    "filePath": str(denoised_audio),
+                    "clips": denoised_clips,
                     "timelineId": timeline_id,
                     "projectId": project_id,
                     "sourceTrackIndex": track_index,
-                    "recordFrame": int(export.get("markIn") or 0),
-                    "durationFrames": duration_frames,
                     "audioTrackType": "mono" if channel_count == 1 else "stereo",
                 },
                 timeout=120,
@@ -1381,6 +1641,7 @@ class DenoiseAssistant:
                 "timelineName": timeline_name,
                 "sourceTrack": track_index,
                 "outputTrack": imported.get("trackIndex"),
+                "clipCount": imported.get("clipCount", len(denoised_clips)),
                 "outputDir": str(output_dir),
                 "retainedDir": str(retained_dir),
             }))
@@ -1449,15 +1710,20 @@ class DenoiseAssistant:
 
     def _refresh_engine_status(self) -> None:
         self.settings["engine"] = self.engine_var.get()
-        ffmpeg = str(self.settings.get("ffmpeg", "")).strip() or find_program(("ffmpeg",), "ffmpeg.exe")
-        if not ffmpeg or not Path(ffmpeg).is_file():
-            self.engine_status.configure(text="请配置 ffmpeg.exe 后开始处理。", fg=self.RED)
+        executable_suffix = ".exe" if sys.platform == "win32" else ""
+        ffmpeg_name = f"ffmpeg{executable_suffix}"
+        deep_filter_name = f"deep-filter{executable_suffix}"
+        ffmpeg = configured_program(self.settings, "ffmpeg", ("ffmpeg",), "ffmpeg.exe")
+        if not ffmpeg:
+            self.engine_status.configure(text=f"请配置 {ffmpeg_name} 后开始处理。", fg=self.RED)
         elif "DeepFilterNet" in self.engine_var.get():
-            binary = str(self.settings.get("deep_filter", "")).strip() or find_program(("deep-filter", "deep_filter"), "deep-filter.exe")
-            if binary and Path(binary).is_file():
+            binary = configured_program(
+                self.settings, "deep_filter", ("deep-filter", "deep_filter"), "deep-filter.exe"
+            )
+            if binary:
                 self.engine_status.configure(text="人声优先，适合持续环境底噪。DeepFilterNet CPU 引擎已就绪。", fg=self.GREEN)
             else:
-                self.engine_status.configure(text="人声优先，适合持续环境底噪。请在“引擎设置”中选择 deep-filter.exe。", fg=self.MUTED)
+                self.engine_status.configure(text=f"人声优先，适合持续环境底噪。请在“引擎设置”中选择 {deep_filter_name}。", fg=self.MUTED)
         self._save()
 
     def _save(self) -> None:
@@ -1553,13 +1819,14 @@ class DenoiseAssistant:
                  font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", padx=12, pady=(12, 8))
         self.ffmpeg_var = tk.StringVar(value=self.settings.get("ffmpeg", ""))
         self.deep_var = tk.StringVar(value=self.settings.get("deep_filter", ""))
-        self._path_row(panel, "ffmpeg.exe", self.ffmpeg_var, self._browse_ffmpeg)
-        self._path_row(panel, "deep-filter.exe", self.deep_var, self._browse_deepfilter)
+        executable_suffix = ".exe" if sys.platform == "win32" else ""
+        self._path_row(panel, f"ffmpeg{executable_suffix}", self.ffmpeg_var, self._browse_ffmpeg)
+        self._path_row(panel, f"deep-filter{executable_suffix}", self.deep_var, self._browse_deepfilter)
         tk.Label(panel, text="降噪核心固定使用 DeepFilterNet；FFmpeg 仅负责读取/转换媒体。",
                  bg=self.PANEL, fg=self.MUTED, justify="left", font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=12, pady=(8, 10))
         download_row = tk.Frame(panel, bg=self.PANEL)
         download_row.pack(fill="x", padx=12, pady=(0, 10))
-        self._button(download_row, "FFmpeg 下载页", lambda: webbrowser.open("https://ffmpeg.org/download.html#build-windows"))\
+        self._button(download_row, "FFmpeg 下载页", lambda: webbrowser.open("https://ffmpeg.org/download.html"))\
             .pack(side="left", fill="x", expand=True)
         self._button(download_row, "DeepFilterNet 发布页", lambda: webbrowser.open("https://github.com/Rikorose/DeepFilterNet/releases"))\
             .pack(side="left", fill="x", expand=True, padx=(6, 0))
@@ -1578,12 +1845,19 @@ class DenoiseAssistant:
         self._button(row, "浏览", command).pack(side="right")
 
     def _browse_ffmpeg(self) -> None:
-        path = filedialog.askopenfilename(title="选择 ffmpeg.exe", filetypes=[("ffmpeg.exe", "ffmpeg.exe"), ("程序", "*.exe")])
+        if sys.platform == "win32":
+            filetypes = [("ffmpeg.exe", "ffmpeg.exe"), ("程序", "*.exe")]
+            title = "选择 ffmpeg.exe"
+        else:
+            filetypes = [("ffmpeg", "ffmpeg"), ("所有文件", "*")]
+            title = "选择 ffmpeg"
+        path = filedialog.askopenfilename(title=title, filetypes=filetypes)
         if path:
             self.ffmpeg_var.set(path)
 
     def _browse_deepfilter(self) -> None:
-        path = filedialog.askopenfilename(title="选择 DeepFilterNet 命令行程序", filetypes=[("Windows 程序", "*.exe"), ("所有文件", "*.*")])
+        filetypes = (("Windows 程序", "*.exe"), ("所有文件", "*.*")) if sys.platform == "win32" else (("deep-filter", "deep-filter"), ("所有文件", "*"))
+        path = filedialog.askopenfilename(title="选择 DeepFilterNet 命令行程序", filetypes=filetypes)
         if path:
             self.deep_var.set(path)
 
@@ -1718,8 +1992,9 @@ class DenoiseAssistant:
                     self.local_progress_label.configure(text="已送回 Resolve")
                     self.status_var.set("DaVinci 时间线降噪完成。")
                     self.resolve_hint_label.configure(
-                        text=f"已写回“{value.get('timelineName') or '当前时间线'}”的 A{value.get('outputTrack')}。原音轨保持不变，可在 Resolve 中自行删留。"
+                        text=f"已处理 {value.get('clipCount', 0)} 段并写回“{value.get('timelineName') or '当前时间线'}”的 A{value.get('outputTrack')}。原音轨保持不变，可在 Resolve 中自行删留。"
                     )
+                    self.root.after(1000, self.exit_assistant)
                 elif kind == "resolve_failed":
                     self.is_processing = False
                     self.resolve_mode_active = False
@@ -1770,7 +2045,7 @@ class DenoiseAssistant:
                     elif successes:
                         if messagebox.askyesno("处理完成", f"已生成 {len(successes)} 个降噪素材。\n要打开输出文件夹吗？", parent=self.root):
                             try:
-                                os.startfile(str(successes[0].parent))
+                                open_in_file_manager(successes[0].parent)
                             except OSError:
                                 pass
         except queue.Empty:

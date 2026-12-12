@@ -81,6 +81,7 @@ namespace DenoiseAssistantBootstrap
                 startInfo.WorkingDirectory = versionDirectory;
                 startInfo.UseShellExecute = false;
                 startInfo.Arguments = args == null ? string.Empty : string.Join(" ", args);
+                startInfo.EnvironmentVariables["DENOISE_ASSISTANT_LAUNCHER"] = self;
                 Process.Start(startInfo);
                 return 0;
             }

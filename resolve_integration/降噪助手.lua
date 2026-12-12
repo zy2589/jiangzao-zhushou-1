@@ -159,11 +159,11 @@ local function request_desktop_launch()
     local executor = os and os.execute
     if type(executor) == "function" then
         local ok, result = pcall(function() return executor(APP_LAUNCH_COMMAND) end)
-        if not ok or result == nil then
-            print("[降噪助手] 无法自动启动桌面软件，请手动打开降噪助手.exe。")
+        if not ok or result == nil or result == false or (type(result) == "number" and result ~= 0) then
+            print("[降噪助手] 无法自动启动桌面软件，请手动打开降噪助手。")
         end
     else
-        print("[降噪助手] Resolve 当前环境不允许脚本启动桌面软件，请先手动打开降噪助手.exe。")
+        print("[降噪助手] Resolve 当前环境不允许脚本启动桌面软件，请先手动打开降噪助手。")
     end
 end
 
@@ -339,6 +339,47 @@ local function get_export_range(timeline, payload)
     return timelineStart, timelineEnd
 end
 
+local function get_enabled_audio_segments(timeline, trackIndex, rangeStart, rangeEnd)
+    local items = timeline:GetItemListInTrack("audio", trackIndex) or {}
+    local candidates = {}
+    for _, item in ipairs(items) do
+        local typeOk, itemType = pcall(function() return item:GetType() end)
+        if not (typeOk and itemType == "transition") then
+            local enabledOk, enabled = pcall(function() return item:GetClipEnabled() end)
+            if not enabledOk or enabled == nil then
+                error("Resolve 无法读取音频片段的启用状态；为避免处理静音片段，已取消导出。")
+            end
+            if enabled ~= false then
+                local startOk, itemStart = pcall(function() return tonumber(item:GetStart()) end)
+                local durationOk, itemDuration = pcall(function() return tonumber(item:GetDuration()) end)
+                if not startOk or not durationOk or not itemStart or not itemDuration or itemDuration <= 0 then
+                    error("Resolve 无法读取音频片段的位置或时长；为避免错位，已取消导出。")
+                end
+                local segmentStart = math.max(rangeStart, itemStart)
+                local segmentEnd = math.min(rangeEnd, itemStart + itemDuration)
+                segmentStart = math.floor(segmentStart + 0.5)
+                segmentEnd = math.floor(segmentEnd + 0.5)
+                if segmentEnd > segmentStart then
+                    candidates[#candidates + 1] = { startFrame = segmentStart, endFrame = segmentEnd }
+                end
+            end
+        end
+    end
+    table.sort(candidates, function(left, right) return left.startFrame < right.startFrame end)
+    local segments = {}
+    for _, candidate in ipairs(candidates) do
+        local previous = segments[#segments]
+        if previous and candidate.startFrame <= previous.endFrame then
+            -- Adjacent/overlapping active clips render as one continuous segment,
+            -- so a layered track is not duplicated when placed back.
+            previous.endFrame = math.max(previous.endFrame, candidate.endFrame)
+        else
+            segments[#segments + 1] = candidate
+        end
+    end
+    return segments
+end
+
 local function render_progress(project, renderId)
     local ok, status = pcall(function() return project:GetRenderJobStatus(renderId) end)
     if ok and type(status) == "table" then
@@ -366,7 +407,7 @@ local function export_audio(requestId, payload)
         previousTracks[index] = enabled
     end
 
-    local renderId = nil
+    local renderIds = {}
     local presetName = "DenoiseAssistantBackup_" .. tostring(os.time()) .. "_" .. requestId:sub(1, 8)
     local presetSaved = false
     local renderMutated = false
@@ -382,7 +423,9 @@ local function export_audio(requestId, payload)
                 pcall(function() timeline:SetTrackEnable("audio", index, previousTracks[index]) end)
             end
         end
-        if renderId ~= nil then pcall(function() project:DeleteRenderJob(renderId) end) end
+        for _, renderId in ipairs(renderIds) do
+            pcall(function() project:DeleteRenderJob(renderId) end)
+        end
         if presetSaved then
             local loaded = false
             pcall(function() loaded = project:LoadRenderPreset(presetName) == true end)
@@ -417,6 +460,10 @@ local function export_audio(requestId, payload)
             error("Resolve 无法备份当前导出预设；为保留你的导出设置，已取消操作。")
         end
         activate_timeline(project, timeline, previousTimeline)
+        local segments = get_enabled_audio_segments(timeline, selectedTrack, markIn, markOut)
+        if #segments == 0 then
+            error("所选范围内没有启用的音频片段可供降噪。")
+        end
         for index = 1, trackCount do
             timeline:SetTrackEnable("audio", index, index == selectedTrack)
         end
@@ -445,8 +492,9 @@ local function export_audio(requestId, payload)
             MarkIn = markIn,
             MarkOut = markOut,
         })
-        renderId = project:AddRenderJob()
+        local renderId = project:AddRenderJob()
         if not renderId then error("Resolve 未能创建音频导出任务。") end
+        renderIds[#renderIds + 1] = renderId
         local started = project:StartRendering(renderId)
         if not started then
             wait_seconds(0.5)
@@ -476,7 +524,10 @@ local function export_audio(requestId, payload)
             wait_seconds(0.25)
         end
         if not fileReady then error("Resolve 导出结束，但没有找到生成的 WAV 文件。") end
-        return { filePath = outputPath, markIn = markIn, markOut = markOut,
+        for index, segment in ipairs(segments) do
+            segment.durationFrames = segment.endFrame - segment.startFrame
+        end
+        return { filePath = outputPath, clips = segments, markIn = markIn, markOut = markOut,
             frameRate = frameRate, trackIndex = selectedTrack,
             timelineId = timeline:GetUniqueId(), projectId = projectId }
     end)
@@ -492,14 +543,8 @@ local function add_audio(requestId, payload)
     local ok, result = pcall(function()
         activate_timeline(project, timeline, previousTimeline)
         local mediaPool = project:GetMediaPool()
-        local filePath = payload.filePath
-        if type(filePath) ~= "string" or not file_exists(filePath) then
-            error("找不到已降噪的 WAV 文件。")
-        end
-        local durationFrames = tonumber(payload.durationFrames)
-        if not durationFrames or durationFrames < 1 then error("降噪音频时长无效。") end
-
-        local apiPath = filePath:gsub("/", "\\")
+        local clips = payload.clips
+        if type(clips) ~= "table" or #clips == 0 then error("没有可回填的降噪音频片段。") end
         local importErrors = {}
         local function take_imported_items(items, label)
             if type(items) == "table" and items[1] then return items[1] end
@@ -516,26 +561,49 @@ local function add_audio(requestId, payload)
             return take_imported_items(items, label)
         end
 
-        local mediaItem = try_import("MediaPool 路径列表", function()
-            return mediaPool:ImportMedia({ apiPath })
-        end)
-        if not mediaItem then
-            mediaItem = try_import("MediaPool FilePath 列表", function()
-                return mediaPool:ImportMedia({ { FilePath = apiPath } })
-            end)
-        end
-        if not mediaItem then
-            local storageOk, storage = pcall(function() return resolve:GetMediaStorage() end)
-            if storageOk and storage then
-                mediaItem = try_import("MediaStorage 路径列表", function()
-                    return storage:AddItemListToMediaPool({ apiPath })
-                end)
-            else
-                importErrors[#importErrors + 1] = "无法获取 Resolve MediaStorage"
+        local timelineClips = {}
+        for index, clip in ipairs(clips) do
+            local filePath = clip.filePath
+            local durationFrames = tonumber(clip.durationFrames)
+            local recordFrame = tonumber(clip.recordFrame)
+            if type(filePath) ~= "string" or not file_exists(filePath) then
+                error("找不到第 " .. tostring(index) .. " 个已降噪的 WAV 文件。")
             end
-        end
-        if not mediaItem then
-            error("Resolve 无法导入降噪后的 WAV。文件存在；" .. table.concat(importErrors, "；"))
+            if not durationFrames or durationFrames < 1 or not recordFrame then
+                error("第 " .. tostring(index) .. " 个降噪音频片段的位置或时长无效。")
+            end
+            local apiPath = filePath
+            if package.config:sub(1, 1) == "\\" then
+                apiPath = filePath:gsub("/", "\\")
+            end
+            local mediaItem = try_import("MediaPool 路径列表", function()
+                return mediaPool:ImportMedia({ apiPath })
+            end)
+            if not mediaItem then
+                mediaItem = try_import("MediaPool FilePath 列表", function()
+                    return mediaPool:ImportMedia({ { FilePath = apiPath } })
+                end)
+            end
+            if not mediaItem then
+                local storageOk, storage = pcall(function() return resolve:GetMediaStorage() end)
+                if storageOk and storage then
+                    mediaItem = try_import("MediaStorage 路径列表", function()
+                        return storage:AddItemListToMediaPool({ apiPath })
+                    end)
+                else
+                    importErrors[#importErrors + 1] = "无法获取 Resolve MediaStorage"
+                end
+            end
+            if not mediaItem then
+                error("Resolve 无法导入第 " .. tostring(index) .. " 个降噪 WAV。文件存在；" ..
+                    table.concat(importErrors, "；"))
+            end
+            timelineClips[#timelineClips + 1] = {
+                mediaPoolItem = mediaItem,
+                startFrame = 0,
+                endFrame = durationFrames - 1,
+                recordFrame = recordFrame,
+            }
         end
 
         local trackType = payload.audioTrackType == "mono" and "mono" or "stereo"
@@ -553,28 +621,31 @@ local function add_audio(requestId, payload)
         end
         if tracksAfter <= tracksBefore then error("Resolve 无法创建新的音频轨道。") end
         local newTrack = insertTrack <= tracksBefore and insertTrack or tracksAfter
-        local recordFrame = tonumber(payload.recordFrame) or timeline:GetStartFrame()
-
-        local appendOk, appended = pcall(function()
-            return mediaPool:AppendToTimeline({ {
-                mediaPoolItem = mediaItem,
-                startFrame = 0,
-                endFrame = durationFrames - 1,
-                recordFrame = recordFrame,
+        local appendClips = {}
+        for index, clip in ipairs(timelineClips) do
+            appendClips[index] = {
+                mediaPoolItem = clip.mediaPoolItem,
+                startFrame = clip.startFrame,
+                endFrame = clip.endFrame,
+                recordFrame = clip.recordFrame,
                 trackIndex = newTrack,
-            } })
-        end)
-        local placed = false
-        if appendOk and type(appended) == "table" and appended[1] then
-            pcall(function() placed = appended[1]:GetStart() ~= nil end)
+            }
         end
-        if not placed then
+        local appendOk, appended = pcall(function() return mediaPool:AppendToTimeline(appendClips) end)
+        local placedCount = 0
+        if appendOk and type(appended) == "table" then
+            for _, item in ipairs(appended) do
+                local itemOk, itemStart = pcall(function() return item and item:GetStart() end)
+                if itemOk and itemStart ~= nil then placedCount = placedCount + 1 end
+            end
+        end
+        if placedCount ~= #timelineClips then
             pcall(function() timeline:DeleteTrack("audio", newTrack) end)
-            error("Resolve 未能把降噪音频放回时间线。")
+            error("Resolve 未能把所有降噪音频片段放回时间线。")
         end
 
         pcall(function() timeline:SetTrackName("audio", newTrack, "降噪音频") end)
-        return { trackIndex = newTrack, recordFrame = recordFrame, frameRate = frameRate,
+        return { trackIndex = newTrack, clipCount = placedCount, frameRate = frameRate,
             sourceTrackIndex = sourceTrack, timelineId = timeline:GetUniqueId(), projectId = projectId }
     end)
     if previousTimeline and previousTimeline:GetUniqueId() ~= timeline:GetUniqueId() then

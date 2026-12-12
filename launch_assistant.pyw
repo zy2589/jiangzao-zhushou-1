@@ -14,6 +14,16 @@ _INSTANCE_MUTEX = None
 _WATCHER_MUTEX = None
 
 
+def _app_data_dir() -> Path:
+    if sys.platform == "win32":
+        root = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    elif sys.platform == "darwin":
+        root = Path.home() / "Library" / "Application Support"
+    else:
+        root = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    return root / "DenoiseAssistant"
+
+
 def _create_mutex(name: str) -> tuple[object | None, bool]:
     if os.name != "nt":
         return object(), False
@@ -169,7 +179,7 @@ def watcher_main() -> None:
 
 
 def bring_existing_assistant_forward() -> None:
-    if os.name != "nt":
+    if sys.platform != "win32":
         return
     try:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -207,6 +217,22 @@ def bring_existing_assistant_forward() -> None:
 
 def acquire_single_instance() -> bool:
     global _INSTANCE_MUTEX
+    if sys.platform == "darwin":
+        try:
+            import fcntl
+
+            lock_dir = _app_data_dir()
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            lock_file = (lock_dir / "app.lock").open("a+")
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock_file.close()
+                return False
+            _INSTANCE_MUTEX = lock_file
+        except OSError:
+            return True
+        return True
     if os.name != "nt":
         return True
     mutex, already_running = _create_mutex("Local\\DenoiseAssistant.SingleInstance")
@@ -231,7 +257,7 @@ def main() -> None:
         return
     if not acquire_single_instance():
         return
-    if "--launched-by-watcher" not in sys.argv[1:]:
+    if sys.platform == "win32" and "--launched-by-watcher" not in sys.argv[1:]:
         try:
             ensure_watcher()
         except Exception:
@@ -244,7 +270,7 @@ def main() -> None:
         start_app()
     except Exception:
         details = traceback.format_exc()
-        log_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "DenoiseAssistant"
+        log_dir = _app_data_dir()
         log_path = log_dir / "startup.log"
         try:
             log_dir.mkdir(parents=True, exist_ok=True)
@@ -253,12 +279,18 @@ def main() -> None:
         except OSError:
             pass
         try:
-            ctypes.windll.user32.MessageBoxW(
-                0,
-                f"降噪助手没有启动成功。\n\n错误日志：{log_path}\n\n{details[-2200:]}",
-                "降噪助手 - 启动失败",
-                0x10,
-            )
+            if sys.platform == "win32":
+                ctypes.windll.user32.MessageBoxW(
+                    0,
+                    f"降噪助手没有启动成功。\n\n错误日志：{log_path}\n\n{details[-2200:]}",
+                    "降噪助手 - 启动失败",
+                    0x10,
+                )
+            elif sys.platform == "darwin":
+                subprocess.run([
+                    "osascript", "-e",
+                    'display dialog "降噪助手没有启动成功，请查看日志文件。" buttons {"好"} with icon stop',
+                ], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
 
