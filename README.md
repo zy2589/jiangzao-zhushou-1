@@ -4,7 +4,7 @@ Windows 和 macOS 本地音频与视频降噪工具，支持独立处理素材�
 
 ## 下载
 
-[Windows 与 macOS 安装包和校验文件](https://github.com/zy2589/jiangzao-zhushou-1/releases) · [GitHub Actions 构建产物](https://github.com/zy2589/jiangzao-zhushou-1/actions/workflows/build.yml)
+[Windows 与 macOS 安装包和校验文件](https://github.com/zy2589/jiangzaozhushou/releases) · [GitHub Actions 构建产物](https://github.com/zy2589/jiangzaozhushou/actions/workflows/build.yml)
 
 Mac 发布包提供 Apple 芯片和 Intel 两种版本。首次打开未签名的应用时，在 Finder 中按住 Control 点击应用，选择“打开”，再确认打开。Mac 版需要先安装 FFmpeg：`brew install ffmpeg`。如使用 Resolve 时间线降噪，助手会把脚本安装到当前用户的 Resolve Utility 脚本目录。
 
