@@ -160,7 +160,7 @@ def package(app_path: Path, target: str) -> tuple[Path, Path]:
     )
     for archive in (dmg_path, zip_path):
         checksum_path = archive.with_suffix(archive.suffix + ".sha256")
-        checksum_path.write_text(f"{sha256(archive)}  {archive.name}\n", encoding="ascii")
+        checksum_path.write_text(f"{sha256(archive)}  {archive.name}\n", encoding="utf-8")
     return dmg_path, zip_path
 
 

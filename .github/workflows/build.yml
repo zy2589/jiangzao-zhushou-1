@@ -13,6 +13,8 @@ jobs:
   windows:
     name: Windows x64
     runs-on: windows-2025
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -29,7 +31,7 @@ jobs:
         run: |
           $exePath = "dist/降噪助手.exe"
           $hash = (Get-FileHash -Algorithm SHA256 $exePath).Hash.ToLowerInvariant()
-          "$hash  降噪助手.exe" | Set-Content -Encoding ascii "dist/降噪助手.exe.sha256"
+          "$hash  降噪助手.exe" | Set-Content -Encoding utf8NoBOM "dist/降噪助手.exe.sha256"
       - uses: actions/upload-artifact@v7
         with:
           name: DenoiseAssistant-Windows-x64
@@ -62,6 +64,7 @@ jobs:
       - name: Build macOS app
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
+          PYTHONUTF8: "1"
         run: python build_macos.py --target "${{ matrix.target }}"
       - uses: actions/upload-artifact@v7
         with:
